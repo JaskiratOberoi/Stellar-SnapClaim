@@ -124,7 +124,7 @@ export function InstallCard() {
         tone="sage"
         icon={{ ios: 'square.and.arrow.down.on.square', android: 'add_to_home_screen', web: 'add_to_home_screen' }}
         kicker={kind === 'desktop' ? 'Desktop app' : 'Home screen app'}
-        title={kind === 'desktop' ? 'Install as an app' : 'Add to home screen'}
+        title={kind === 'desktop' ? 'Install as an app' : 'Install the app'}
         subtitle={subtitle}
         footer={
           <>

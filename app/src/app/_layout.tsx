@@ -55,7 +55,10 @@ function Navigation({ fontsLoaded }: { fontsLoaded: boolean }) {
       </Stack.Protected>
       <Stack.Protected guard={!signedIn}>
         <Stack.Screen name="sign-in" options={{ animation: 'fade', animationTypeForReplace: 'pop' }} />
+        <Stack.Screen name="forgot-password" options={{ animation: 'fade' }} />
       </Stack.Protected>
+      {/* A mailed reset link opens whether or not this device is signed in. */}
+      <Stack.Screen name="reset-password" options={{ animation: 'fade' }} />
     </Stack>
     {/* The coach layer sits over every screen, tab bar included. */}
     <GuideOverlay />

@@ -159,6 +159,63 @@ const noReset = await call('POST', `/api/v1/admin/users/${superAdmin.id}/reset-p
 assert.equal(noReset.status, 403, JSON.stringify(noReset.data));
 log('Admin cannot edit the super admin or reset their password');
 
+// Forgot password. The answer is the same for an address nobody has, so it cannot be used to find accounts.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const unknown = await call('POST', '/api/v1/auth/forgot-password', { body: { email: `nobody-${stamp}@snapclaim.local` } });
+assert.equal(unknown.status, 200, JSON.stringify(unknown.data));
+const forgot = await call('POST', '/api/v1/auth/forgot-password', { body: { email: newcomer.email } });
+assert.equal(forgot.status, 200, JSON.stringify(forgot.data));
+assert.deepEqual(forgot.data, unknown.data, 'a known and an unknown address get the same answer');
+const badToken = await call('POST', '/api/v1/auth/reset-password', { body: { token: 'not-a-token', new_password: 'Whatever123!' } });
+assert.equal(badToken.status, 400);
+assert.equal(badToken.data.error.code, 'invalid_token');
+log(`Forgot password answers the same for any address (delivery: ${forgot.data.delivery}); a made-up token is refused`);
+
+if (forgot.data.delivery === 'email') {
+  // SMTP is on: the link arrives in the dev mail sink (Mailpit).
+  const mailpit = (process.env.SNAPCLAIM_MAILPIT ?? 'http://localhost:8025').replace(/\/$/, '');
+  let token = null;
+  for (let i = 0; i < 40 && !token; i++) {
+    const found = await (await fetch(`${mailpit}/api/v1/search?query=${encodeURIComponent('to:' + newcomer.email)}`)).json();
+    const id = found.messages?.[0]?.ID;
+    if (id) {
+      const mail = await (await fetch(`${mailpit}/api/v1/message/${id}`)).json();
+      const m = /reset-password\?token=([A-Za-z0-9_%-]+)/.exec(mail.Text ?? '');
+      if (m) token = decodeURIComponent(m[1]);
+    }
+    if (!token) await sleep(250);
+  }
+  assert.ok(token, 'the reset mail arrived with a link');
+  const valid = await call('POST', '/api/v1/auth/reset-password/check', { body: { token } });
+  assert.equal(valid.data.valid, true);
+  const tooShort = await call('POST', '/api/v1/auth/reset-password', { body: { token, new_password: 'short' } });
+  assert.equal(tooShort.status, 400);
+  const reset = await call('POST', '/api/v1/auth/reset-password', { body: { token, new_password: 'Fresh12345!' } });
+  assert.equal(reset.status, 204);
+  const withNew = await call('POST', '/api/v1/auth/login', { body: { email: newcomer.email, password: 'Fresh12345!' } });
+  assert.equal(withNew.status, 200, 'the new password signs in');
+  const withOld = await call('POST', '/api/v1/auth/login', { body: { email: newcomer.email, password: newcomer.password } });
+  assert.equal(withOld.status, 401, 'the old password no longer does');
+  const again = await call('POST', '/api/v1/auth/reset-password', { body: { token, new_password: 'Another12345!' } });
+  assert.equal(again.status, 400, 'a link works once');
+  const spent = await call('POST', '/api/v1/auth/reset-password/check', { body: { token } });
+  assert.equal(spent.data.valid, false);
+  log('The mailed link set a new password once; the old password and a second use are refused');
+} else {
+  // No SMTP: the request is a flag for the people who can reset the password, and nobody else.
+  const flagged = (await call('GET', '/api/v1/users', { token: director.access_token })).data.items.find((u) => u.id === onboarded.data.id);
+  assert.ok(flagged.reset_requested_at, 'the admin sees the request');
+  const hidden = (await call('GET', '/api/v1/users', { token: manager.access_token })).data.items.find((u) => u.id === onboarded.data.id);
+  assert.equal(hidden.reset_requested_at ?? null, null, 'an approver does not');
+  const settled = await call('POST', `/api/v1/admin/users/${onboarded.data.id}/reset-password`, { token: director.access_token, body: { new_password: 'Fresh12345!' } });
+  assert.equal(settled.status, 204);
+  const cleared = (await call('GET', '/api/v1/users', { token: director.access_token })).data.items.find((u) => u.id === onboarded.data.id);
+  assert.equal(cleared.reset_requested_at ?? null, null, 'the reset settles the request');
+  const withNew = await call('POST', '/api/v1/auth/login', { body: { email: newcomer.email, password: 'Fresh12345!' } });
+  assert.equal(withNew.status, 200, 'the temporary password signs in');
+  log('The request showed up for the admin only; their reset settled it and the temporary password signs in');
+}
+
 const noPolicy = await call('PUT', '/api/v1/admin/policy', { token: director.access_token, body: [] });
 assert.equal(noPolicy.status, 403, 'policy stays super-admin only');
 const superToken = (await login('admin@snapclaim.local', 'ChangeMe123!')).access_token;

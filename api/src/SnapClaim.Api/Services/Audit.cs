@@ -28,11 +28,12 @@ public static class Audit
                 entityId = entityId?.ToString(),
                 summary,
                 details = JsonSerializer.Serialize(details ?? new { }, JsonOpts),
-                ip = Ip(http),
+                ip = ClientIp(http),
                 ua = Agent(http),
             }, tx);
 
-    private static string? Ip(HttpContext? http)
+    /// <summary>The caller's address as the tunnel or proxy in front reports it.</summary>
+    public static string? ClientIp(HttpContext? http)
     {
         if (http is null) return null;
         var h = http.Request.Headers;

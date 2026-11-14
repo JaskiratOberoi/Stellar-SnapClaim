@@ -6,12 +6,14 @@ import { StyleSheet, View } from 'react-native';
 
 import { Lifecycle } from '@/components/art';
 import { Button } from '@/components/button';
-import { Field, FieldGroup } from '@/components/field';
+import { CHANGELOG, ReleaseNotes } from '@/components/changelog';
+import { FieldGroup, PasswordField } from '@/components/field';
 import { Screen } from '@/components/screen';
 import { Fact, SettingsSection } from '@/components/settings-section';
 import { ThemedText } from '@/components/themed-text';
 import { Radius, Spacing } from '@/constants/theme';
 import { useGuide } from '@/guide/guide';
+import { useRequest } from '@/hooks/use-request';
 import { homeTour } from '@/guide/tours';
 import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
@@ -19,6 +21,7 @@ import { Presence } from '@/motion/presence';
 import { Tap } from '@/motion/tap';
 import { API_URL, api, describeError } from '@/services/api';
 import { formatNumber } from '@/services/format';
+import type { User } from '@/services/types';
 
 const ROLE_LABEL = { super_admin: 'Super admin', admin: 'Admin', approver: 'Approver', employee: 'Employee' } as const;
 
@@ -30,6 +33,11 @@ export default function SettingsScreen() {
   const [next, setNext] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
   const [pwNotice, setPwNotice] = useState<string | null>(null);
+  const [showNews, setShowNews] = useState(false);
+  // Administrators: how many people are waiting on a new password.
+  const manages = can('users');
+  const people = useRequest(() => (manages ? api<{ items: User[] }>('/api/v1/users') : Promise.resolve({ items: [] as User[] })), [manages]);
+  const waiting = (people.data?.items ?? []).filter((u) => u.reset_requested_at).length;
 
   const changePassword = async () => {
     setPwBusy(true);
@@ -73,7 +81,7 @@ export default function SettingsScreen() {
 
         {can('users') || can('policy') || can('audit') ? (
           <SettingsSection title="Administration" description="People, the spending policy, and the record of everything anyone did.">
-            {can('users') ? <LinkCard icon={{ ios: 'person.2.fill', android: 'group', web: 'group' }} title="People & reporting lines" subtitle={can('users.admins') ? 'Onboard and offboard, set approvers and roles' : 'Onboard employees and approvers, set who approves'} onPress={() => router.push('/admin/users')} /> : null}
+            {can('users') ? <LinkCard icon={{ ios: 'person.2.fill', android: 'group', web: 'group' }} title="People & reporting lines" subtitle={waiting ? `${waiting} ${waiting === 1 ? 'person' : 'people'} asked for a new password` : can('users.admins') ? 'Onboard and offboard, set approvers and roles' : 'Onboard employees and approvers, set who approves'} onPress={() => router.push('/admin/users')} /> : null}
             {can('policy') ? <LinkCard icon={{ ios: 'shield.lefthalf.filled', android: 'policy', web: 'policy' }} title="Spending policy" subtitle="Caps, receipt thresholds, submission window" onPress={() => router.push('/admin/policy')} /> : null}
             {can('audit') ? <LinkCard icon={{ ios: 'list.bullet.rectangle', android: 'history', web: 'history' }} title="Audit trail" subtitle="Every sign-in, claim, decision and change, newest first" onPress={() => router.push('/admin/audit')} /> : null}
           </SettingsSection>
@@ -104,13 +112,19 @@ export default function SettingsScreen() {
           </View>
           <View style={styles.actions}>
             <Button title="Replay the welcome tour" variant="secondary" compact icon={{ ios: 'sparkles', android: 'tour', web: 'tour' }} onPress={replayTour} />
+            <Button title={showNews ? 'Hide what is new' : 'What is new'} variant="secondary" compact icon={{ ios: 'newspaper', android: 'auto_awesome', web: 'auto_awesome' }} onPress={() => setShowNews((s) => !s)} />
           </View>
+          <Presence visible={showNews} y={8}>
+            <View style={[styles.loop, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+              <ReleaseNotes releases={CHANGELOG.slice(0, 4)} />
+            </View>
+          </Presence>
         </SettingsSection>
 
         <SettingsSection title="Account" description="Change your password, or sign out of this device.">
           <FieldGroup>
-            <Field label="Current password" value={current} onChangeText={setCurrent} secureTextEntry autoComplete="current-password" />
-            <Field label="New password" value={next} onChangeText={setNext} secureTextEntry autoComplete="new-password" hint="At least 8 characters" />
+            <PasswordField label="Current password" value={current} onChangeText={setCurrent} autoComplete="current-password" />
+            <PasswordField label="New password" value={next} onChangeText={setNext} autoComplete="new-password" hint="At least 8 characters" />
           </FieldGroup>
           <Presence visible={pwNotice !== null} y={6}>
             <ThemedText type="small" style={{ color: pwNotice === 'Password changed.' ? theme.success : theme.danger }}>

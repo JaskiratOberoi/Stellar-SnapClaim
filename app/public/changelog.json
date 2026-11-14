@@ -1,0 +1,36 @@
+{
+  "releases": [
+    {
+      "id": "2026-11-14",
+      "date": "2026-11-14",
+      "title": "Forgot password, and a livelier welcome",
+      "items": [
+        "Forgot your password? Reset it yourself from the sign-in screen.",
+        "Show or hide your password as you type it.",
+        "The sign-in screen has receipts and seals adrift in the background.",
+        "Administrators see who has asked for a new password, at the top of People.",
+        "Updates now arrive with a note of what changed, like this one."
+      ]
+    },
+    {
+      "id": "2026-11-04",
+      "date": "2026-11-04",
+      "title": "SnapClaim on your home screen",
+      "items": [
+        "Add SnapClaim to your home screen and open it like any app.",
+        "A button appears when a new version is ready, so you are never on an old one."
+      ]
+    },
+    {
+      "id": "2026-11-03",
+      "date": "2026-11-03",
+      "title": "A guided first day",
+      "items": [
+        "A short tour shows new people where everything is; replay it from Settings.",
+        "Receipts are read on our own server: vendor, date, total, tax and items.",
+        "Sending a claim ends with a seal and tells you who will see it.",
+        "Administrators can onboard employees and approvers."
+      ]
+    }
+  ]
+}

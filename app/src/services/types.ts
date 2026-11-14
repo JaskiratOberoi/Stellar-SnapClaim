@@ -28,6 +28,8 @@ export type User = {
   manager_name?: string | null;
   is_active: boolean;
   capabilities: string[];
+  /** Set for administrators only: when this person asked for a new password, while that request is open. */
+  reset_requested_at?: string | null;
 };
 
 export type Company = { id: string; name: string; currency: string; timezone: string };

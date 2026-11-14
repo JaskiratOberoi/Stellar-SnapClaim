@@ -21,7 +21,8 @@ public static class AdminEndpoints
             var me = Current.From(http.User);
             me.RequireApprover();
             await using var conn = await db.Open();
-            var rows = await conn.QueryAsync<AuthEndpoints.UserRow>(AuthEndpoints.UserSql + " WHERE u.company_id = @companyId" + (includeInactive == true ? "" : " AND u.is_active") + " ORDER BY u.full_name", new { companyId = me.CompanyId });
+            // Only the people who can reset a password see who has asked for one.
+            var rows = await conn.QueryAsync<AuthEndpoints.UserRow>((me.IsReviewer ? AuthEndpoints.UserWithResetSql : AuthEndpoints.UserSql) + " WHERE u.company_id = @companyId" + (includeInactive == true ? "" : " AND u.is_active") + " ORDER BY u.full_name", new { companyId = me.CompanyId });
             return Results.Ok(new { items = rows.Select(AuthEndpoints.Profile) });
         }).RequireAuthorization(Policies.User);
 
@@ -82,6 +83,8 @@ public static class AdminEndpoints
             var n = await conn.ExecuteAsync("UPDATE app_user SET password_hash = @hash, session_version = session_version + 1, updated_at = now() WHERE id = @id AND company_id = @companyId",
                 new { id, companyId = me.CompanyId, hash = Bootstrap.Hash(req.NewPassword) });
             if (n == 0) throw ApiException.NotFound("User");
+            // That settles their "I forgot my password" request, and any reset link still out there.
+            await conn.ExecuteAsync("UPDATE password_reset SET resolved_at = now() WHERE user_id = @id AND resolved_at IS NULL; UPDATE refresh_token SET revoked_at = now() WHERE user_id = @id AND revoked_at IS NULL", new { id });
             await Audit.Log(conn, null, http, me, "user.reset_password", "user", id, "Reset a person's password");
             return Results.NoContent();
         });

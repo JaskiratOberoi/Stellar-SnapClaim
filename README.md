@@ -66,6 +66,10 @@ The API listens on `127.0.0.1:${SNAPCLAIM_API_PORT}` and the static web build on
 
 Production on this server: **https://expense.genomicslab.in** — compose project `snapclaim`, web on `127.0.0.1:3181`, API on `127.0.0.1:3180` (3170/3171 belong to another app), published through the `telo` cloudflared tunnel (`~/.cloudflared/config.yml`; a new hostname needs an elevated restart of the Cloudflared service). Secrets live in `deploy/.env` on the server only. Redeploy after a pull with the same `docker compose ... up -d --build`.
 
+**Forgot password.** The sign-in screen has a "Forgot password?" link. With `SNAPCLAIM_SMTP_*` set in `deploy/.env` (see `.env.example`; the link uses `SNAPCLAIM_PUBLIC_URL`, or `SNAPCLAIM_PUBLIC_API_URL` when that is unset) it mails a one-time link, good for 30 minutes, that opens `/reset-password`. Without SMTP the request becomes a flag on the People screen for whoever may reset that person's password; a lone super admin then has nobody to ask, so set SMTP up. The answer is the same whether or not the address has an account. In dev, mail lands in Mailpit at http://localhost:8025.
+
+**Updates and the changelog.** The web build registers a service worker stamped at image build time. After a redeploy, open copies of the app show an update dialog listing what changed, read from `app/public/changelog.json`. Add an entry at the top of that file with every deploy people will notice; a deploy without one shows "Fixes and small improvements".
+
 ## API sketch
 
 All under `/api/v1`, JSON snake_case, bearer JWT (access 30 min, refresh rotated).

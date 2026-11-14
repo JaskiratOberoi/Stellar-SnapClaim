@@ -1,3 +1,4 @@
+import { SymbolView } from 'expo-symbols';
 import { useState, type ReactNode } from 'react';
 import { StyleSheet, TextInput, View, type TextInputProps } from 'react-native';
 
@@ -5,6 +6,7 @@ import { ThemedText } from '@/components/themed-text';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
 import { FlashView } from '@/motion/flash-view';
+import { Tap } from '@/motion/tap';
 import { webTransition } from '@/motion/transition';
 
 type Props = TextInputProps & {
@@ -68,6 +70,25 @@ export function Field({ label, hint, error, trailing, prefix, style, flashKey, f
   );
 }
 
+/** A password field with an eye at the end: tap to see what you typed, tap again to hide it. */
+export function PasswordField(props: Omit<Props, 'secureTextEntry' | 'trailing'>) {
+  const theme = useTheme();
+  const [shown, setShown] = useState(false);
+  return (
+    <Field
+      autoCapitalize="none"
+      autoCorrect={false}
+      {...props}
+      secureTextEntry={!shown}
+      trailing={
+        <Tap accessibilityRole="button" accessibilityLabel={shown ? 'Hide password' : 'Show password'} accessibilityState={{ checked: shown }} hitSlop={10} scale={0.85} onPress={() => setShown((s) => !s)} style={styles.eye}>
+          <SymbolView name={shown ? { ios: 'eye.slash', android: 'visibility_off', web: 'visibility_off' } : { ios: 'eye', android: 'visibility', web: 'visibility' }} size={20} tintColor={shown ? theme.accentStrong : theme.textMuted} />
+        </Tap>
+      }
+    />
+  );
+}
+
 export function FieldGroup({ children }: { children: ReactNode }) {
   return <View style={styles.group}>{children}</View>;
 }
@@ -85,4 +106,5 @@ const styles = StyleSheet.create({
   prefix: { marginRight: Spacing.one },
   input: { flex: 1, fontSize: 16, paddingVertical: Spacing.two, outlineWidth: 0 },
   group: { flexDirection: 'row', gap: Spacing.two },
+  eye: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', marginRight: -Spacing.two },
 });

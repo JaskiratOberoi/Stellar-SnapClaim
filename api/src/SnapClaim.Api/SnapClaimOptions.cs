@@ -24,6 +24,15 @@ public sealed class SnapClaimOptions
     /// <summary>Base URL of the OCR sidecar (ocr/). Empty = extraction skipped, manual entry only.</summary>
     public string OcrUrl { get; init; } = "";
     public int MaxReceiptBytes { get; init; } = 8 * 1024 * 1024;
+    /// <summary>The site's own origin, for links in mail (password reset). Empty = no mail links.</summary>
+    public string PublicUrl { get; init; } = "";
+    /// <summary>SMTP for the password reset mail. No host = forgotten passwords go to the person's administrators.</summary>
+    public string SmtpHost { get; init; } = "";
+    public int SmtpPort { get; init; } = 587;
+    public string SmtpUser { get; init; } = "";
+    public string SmtpPassword { get; init; } = "";
+    public string SmtpFrom { get; init; } = "";
+    public bool SmtpTls { get; init; } = true;
 
     public static SnapClaimOptions From(IConfiguration c)
     {
@@ -55,6 +64,14 @@ public sealed class SnapClaimOptions
             BootstrapCompanyName = c["SNAPCLAIM_COMPANY_NAME"] ?? "My Company",
             OcrUrl = c["SNAPCLAIM_OCR_URL"] ?? "",
             MaxReceiptBytes = int.TryParse(c["SNAPCLAIM_MAX_RECEIPT_BYTES"], out var mb) ? mb : 8 * 1024 * 1024,
+            PublicUrl = (c["SNAPCLAIM_PUBLIC_URL"] ?? c["SNAPCLAIM_PUBLIC_API_URL"] ?? "").Trim().TrimEnd('/'),
+            SmtpHost = (c["SNAPCLAIM_SMTP_HOST"] ?? "").Trim(),
+            SmtpPort = int.TryParse(c["SNAPCLAIM_SMTP_PORT"], out var sp) ? sp : 587,
+            SmtpUser = (c["SNAPCLAIM_SMTP_USER"] ?? "").Trim(),
+            SmtpPassword = c["SNAPCLAIM_SMTP_PASSWORD"] ?? "",
+            // The From address defaults to the SMTP user when that is itself an address (Gmail, most hosts).
+            SmtpFrom = (c["SNAPCLAIM_SMTP_FROM"] ?? ((c["SNAPCLAIM_SMTP_USER"] ?? "").Contains('@') ? c["SNAPCLAIM_SMTP_USER"]! : "")).Trim(),
+            SmtpTls = !string.Equals(c["SNAPCLAIM_SMTP_TLS"], "false", StringComparison.OrdinalIgnoreCase),
         };
     }
 }

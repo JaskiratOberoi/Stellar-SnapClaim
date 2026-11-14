@@ -15,13 +15,15 @@
 #   api/dev.sh fresh     reset-db + build + start
 #
 # Receipt OCR runs in the snapclaim-ocr-dev container (built from ocr/ by `up`).
+# Mail goes to a Mailpit sink (snapclaim-mail-dev); read it at http://localhost:8025.
+# Put SNAPCLAIM_SMTP_HOST= in api/.env.dev to try the no-mail path (requests go to admins).
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WIN_ROOT="$(cd "$ROOT" && pwd -W 2>/dev/null || echo "$ROOT")"
 PORT="${SNAPCLAIM_DEV_PORT:-8097}"
 
-ENV_ARGS='SNAPCLAIM_DB_CONNECTION="Host=snapclaim-db-dev;Database=snapclaim;Username=snapclaim;Password=snapclaim" SNAPCLAIM_JWT_SIGNING_KEY="dev-only-signing-key-change-me-0123456789abcdef" SNAPCLAIM_SQL_DIR=/src/db/sql SNAPCLAIM_SEED_DIR=/src/db/seed SNAPCLAIM_SEED_DEV=true SNAPCLAIM_OCR_URL=http://snapclaim-ocr-dev:8080 ASPNETCORE_ENVIRONMENT=Development'
+ENV_ARGS='SNAPCLAIM_DB_CONNECTION="Host=snapclaim-db-dev;Database=snapclaim;Username=snapclaim;Password=snapclaim" SNAPCLAIM_JWT_SIGNING_KEY="dev-only-signing-key-change-me-0123456789abcdef" SNAPCLAIM_SQL_DIR=/src/db/sql SNAPCLAIM_SEED_DIR=/src/db/seed SNAPCLAIM_SEED_DEV=true SNAPCLAIM_OCR_URL=http://snapclaim-ocr-dev:8080 SNAPCLAIM_SMTP_HOST=snapclaim-mail-dev SNAPCLAIM_SMTP_PORT=1025 SNAPCLAIM_SMTP_TLS=false SNAPCLAIM_SMTP_FROM=snapclaim@snapclaim.local SNAPCLAIM_PUBLIC_URL=http://localhost:8081 ASPNETCORE_ENVIRONMENT=Development'
 if [ -f "$ROOT/api/.env.dev" ]; then
   # KEY=value lines only; quotes optional.
   while IFS='=' read -r k v; do
@@ -40,8 +42,9 @@ up() {
   docker image inspect snapclaim-ocr:dev >/dev/null 2>&1 || docker build -q -t snapclaim-ocr:dev "$WIN_ROOT/ocr" >/dev/null
   docker ps -a --format '{{.Names}}' | grep -qx snapclaim-ocr-dev || \
     docker run -d --name snapclaim-ocr-dev --network snapclaim-dev snapclaim-ocr:dev >/dev/null
-  docker start snapclaim-db-dev snapclaim-sdk snapclaim-ocr-dev >/dev/null
-  echo "dev containers up (api on :$PORT, postgres on :5497, ocr on the dev network)"
+  docker ps -a --format '{{.Names}}' | grep -qx snapclaim-mail-dev ||     docker run -d --name snapclaim-mail-dev --network snapclaim-dev -p 8025:8025 axllent/mailpit:v1.21 >/dev/null
+  docker start snapclaim-db-dev snapclaim-sdk snapclaim-ocr-dev snapclaim-mail-dev >/dev/null
+  echo "dev containers up (api on :$PORT, postgres on :5497, ocr on the dev network, mail at http://localhost:8025)"
 }
 
 build() {

@@ -1,3 +1,4 @@
+import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
 import { StyleSheet, Switch, View } from 'react-native';
 
@@ -13,6 +14,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { Presence } from '@/motion/presence';
 import { Tap } from '@/motion/tap';
 import { api, describeError } from '@/services/api';
+import { formatDateTime } from '@/services/format';
 import type { Role, User } from '@/services/types';
 
 const ROLES: { value: Role; label: string; tone: ToneName }[] = [
@@ -25,6 +27,15 @@ const roleOf = (role: Role) => ROLES.find((r) => r.value === role) ?? ROLES[0];
 const SENIOR: Role[] = ['admin', 'super_admin'];
 
 type Form = { email: string; full_name: string; role: Role; manager_id: string | null; employee_code: string; department: string; password: string; is_active: boolean };
+/** A temporary password that reads aloud cleanly: no 0/O or 1/l. It is meant to be changed on first sign-in. */
+function temporaryPassword(): string {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const pick = new Uint32Array(10);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(pick);
+  else for (let i = 0; i < pick.length; i++) pick[i] = Math.floor(Math.random() * 2 ** 32);
+  return Array.from(pick, (n) => alphabet[n % alphabet.length]).join('');
+}
+
 const blank: Form = { email: '', full_name: '', role: 'employee', manager_id: null, employee_code: '', department: '', password: '', is_active: true };
 
 export default function UsersScreen() {
@@ -39,13 +50,16 @@ export default function UsersScreen() {
   const [form, setForm] = useState<Form>(blank);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [reveal, setReveal] = useState(false);
 
-  const users = data?.items ?? [];
+  // Anyone waiting on a new password comes first.
+  const users = [...(data?.items ?? [])].sort((a, b) => Number(!!b.reset_requested_at) - Number(!!a.reset_requested_at));
   const approvers = users.filter((u) => u.role !== 'employee' && u.is_active);
 
   const open = (u: User | 'new') => {
     setEditing(u);
     setNotice(null);
+    setReveal(false);
     setForm(
       u === 'new'
         ? blank
@@ -117,12 +131,38 @@ export default function UsersScreen() {
                       <Chip key={a.id} label={a.full_name} selected={form.manager_id === a.id} onPress={() => setForm({ ...form, manager_id: a.id })} />
                     ))}
                 </View>
+                {editing !== 'new' && editing.reset_requested_at ? (
+                  <View style={[styles.asked, { backgroundColor: theme.warningSoft }]}>
+                    <SymbolView name={{ ios: 'key.fill', android: 'key', web: 'key' }} size={18} tintColor={theme.warning} />
+                    <ThemedText type="small" style={[styles.askedText, { color: theme.warning }]}>
+                      {editing.full_name.split(' ')[0]} asked for a new password on {formatDateTime(editing.reset_requested_at)}. Set a temporary one below, save, and pass it on. They can change it under Settings.
+                    </ThemedText>
+                  </View>
+                ) : null}
                 <Field
                   label={editing === 'new' ? 'Password' : 'Reset password'}
                   value={form.password}
                   onChangeText={(v) => setForm({ ...form, password: v })}
-                  secureTextEntry
-                  hint={editing === 'new' ? 'At least 8 characters; share it with them' : 'Leave blank to keep the current password'}
+                  secureTextEntry={!reveal}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  hint={reveal && form.password ? 'Copy it now; it is not shown again after you save' : editing === 'new' ? 'At least 8 characters; share it with them' : 'Leave blank to keep the current password'}
+                  trailing={
+                    <Tap
+                      accessibilityRole="button"
+                      accessibilityLabel="Generate a temporary password"
+                      hitSlop={8}
+                      scale={0.95}
+                      onPress={() => {
+                        setForm({ ...form, password: temporaryPassword() });
+                        setReveal(true);
+                      }}
+                      style={styles.generate}>
+                      <ThemedText type="smallSemi" style={{ color: theme.accentStrong }}>
+                        Generate
+                      </ThemedText>
+                    </Tap>
+                  }
                 />
                 {editing !== 'new' && editing.id !== me?.id ? (
                   <View style={styles.switchRow}>
@@ -182,6 +222,14 @@ export default function UsersScreen() {
                       {u.is_active ? '' : ' · Inactive'}
                       {editable ? '' : ' · Super admin only'}
                     </ThemedText>
+                    {u.reset_requested_at ? (
+                      <View style={styles.askedRow}>
+                        <SymbolView name={{ ios: 'key.fill', android: 'key', web: 'key' }} size={13} tintColor={theme.warning} />
+                        <ThemedText type="caption" style={{ color: theme.warning, fontWeight: 600 }} numberOfLines={1}>
+                          Asked for a new password · {formatDateTime(u.reset_requested_at)}
+                        </ThemedText>
+                      </View>
+                    ) : null}
                   </View>
                   <View style={[styles.rolePill, { backgroundColor: t.soft }]}>
                     <ThemedText type="caption" style={{ color: t.ink, fontWeight: 600 }}>
@@ -215,5 +263,9 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three, paddingHorizontal: Spacing.three, paddingVertical: Spacing.two + Spacing.half },
   avatar: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
   rowText: { flex: 1, gap: 2 },
+  asked: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two, padding: Spacing.two + Spacing.half, borderRadius: 12 },
+  askedText: { flex: 1, fontWeight: 600, lineHeight: 20 },
+  askedRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.one, paddingTop: 2 },
+  generate: { paddingHorizontal: Spacing.two, paddingVertical: Spacing.one },
   rolePill: { paddingHorizontal: Spacing.two + Spacing.half, paddingVertical: Spacing.one, borderRadius: 999 },
 });
