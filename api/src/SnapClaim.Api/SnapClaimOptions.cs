@@ -39,6 +39,9 @@ public sealed class SnapClaimOptions
         string Get(string key, string? fallback = null)
             => c[key] ?? fallback ?? throw new InvalidOperationException($"{key} is not set");
 
+        // A line left blank in the env file (`KEY=`) arrives as an empty string, not as missing; both mean "not set".
+        string? Filled(string key) => string.IsNullOrWhiteSpace(c[key]) ? null : c[key]!.Trim();
+
         var key = Get("SNAPCLAIM_JWT_SIGNING_KEY");
         byte[] keyBytes;
         try { keyBytes = Convert.FromBase64String(key); }
@@ -64,13 +67,13 @@ public sealed class SnapClaimOptions
             BootstrapCompanyName = c["SNAPCLAIM_COMPANY_NAME"] ?? "My Company",
             OcrUrl = c["SNAPCLAIM_OCR_URL"] ?? "",
             MaxReceiptBytes = int.TryParse(c["SNAPCLAIM_MAX_RECEIPT_BYTES"], out var mb) ? mb : 8 * 1024 * 1024,
-            PublicUrl = (c["SNAPCLAIM_PUBLIC_URL"] ?? c["SNAPCLAIM_PUBLIC_API_URL"] ?? "").Trim().TrimEnd('/'),
+            PublicUrl = (Filled("SNAPCLAIM_PUBLIC_URL") ?? Filled("SNAPCLAIM_PUBLIC_API_URL") ?? "").TrimEnd('/'),
             SmtpHost = (c["SNAPCLAIM_SMTP_HOST"] ?? "").Trim(),
             SmtpPort = int.TryParse(c["SNAPCLAIM_SMTP_PORT"], out var sp) ? sp : 587,
             SmtpUser = (c["SNAPCLAIM_SMTP_USER"] ?? "").Trim(),
             SmtpPassword = c["SNAPCLAIM_SMTP_PASSWORD"] ?? "",
             // The From address defaults to the SMTP user when that is itself an address (Gmail, most hosts).
-            SmtpFrom = (c["SNAPCLAIM_SMTP_FROM"] ?? ((c["SNAPCLAIM_SMTP_USER"] ?? "").Contains('@') ? c["SNAPCLAIM_SMTP_USER"]! : "")).Trim(),
+            SmtpFrom = Filled("SNAPCLAIM_SMTP_FROM") ?? (Filled("SNAPCLAIM_SMTP_USER") is { } login && login.Contains('@') ? login : ""),
             SmtpTls = !string.Equals(c["SNAPCLAIM_SMTP_TLS"], "false", StringComparison.OrdinalIgnoreCase),
         };
     }
