@@ -33,6 +33,8 @@ public sealed class SnapClaimOptions
     public string SmtpPassword { get; init; } = "";
     public string SmtpFrom { get; init; } = "";
     public bool SmtpTls { get; init; } = true;
+    /// <summary>The accounts mailbox that month-end summaries are sent to. Empty = "Send to accounts" is off.</summary>
+    public string AccountsEmail { get; init; } = "";
 
     public static SnapClaimOptions From(IConfiguration c)
     {
@@ -75,6 +77,7 @@ public sealed class SnapClaimOptions
             // The From address defaults to the SMTP user when that is itself an address (Gmail, most hosts).
             SmtpFrom = Filled("SNAPCLAIM_SMTP_FROM") ?? (Filled("SNAPCLAIM_SMTP_USER") is { } login && login.Contains('@') ? login : ""),
             SmtpTls = !string.Equals(c["SNAPCLAIM_SMTP_TLS"], "false", StringComparison.OrdinalIgnoreCase),
+            AccountsEmail = Filled("SNAPCLAIM_ACCOUNTS_EMAIL") ?? "",
         };
     }
 }

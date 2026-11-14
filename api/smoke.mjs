@@ -230,6 +230,38 @@ const out = join(tmpdir(), `snapclaim-${period}.xlsx`);
 writeFileSync(out, Buffer.from(xlsx.data));
 log(`Excel export ${xlsx.data.byteLength} bytes → ${out}`);
 
+// Send to accounts: a reviewer reads one person's approved claims as a table, then mails it.
+const accountsPath = `/api/v1/months/${period}/accounts/${ravi.user.id}`;
+const preview = await call('GET', accountsPath, { token: director.access_token });
+assert.equal(preview.status, 200, JSON.stringify(preview.data));
+assert.ok(preview.data.rows.some((r) => r.claim_no === claim.claim_no), 'the approved claim is in the table');
+assert.ok(Math.abs(preview.data.total - preview.data.rows.reduce((n, r) => n + r.amount, 0)) < 0.005, 'the total is the sum of the rows');
+assert.ok(preview.data.rows.every((r) => r.status === 'approved' || r.status === 'cleared'), 'only approved claims are listed');
+const noPreview = await call('GET', accountsPath, { token: manager.access_token });
+assert.equal(noPreview.status, 403, 'an approver cannot send to accounts');
+const reviewed = { expected_count: preview.data.claim_count, expected_total: preview.data.total };
+const stale = await call('POST', accountsPath, { token: director.access_token, body: { note: null, ...reviewed, expected_count: reviewed.expected_count + 1 } });
+assert.equal(stale.status, 409, JSON.stringify(stale.data));
+if (preview.data.mail_ready) {
+  assert.equal(stale.data.error.code, 'changed', 'a table that moved since the review is not sent');
+  const noteText = `Smoke ${stamp}`;
+  const sent = await call('POST', accountsPath, { token: director.access_token, body: { note: noteText, ...reviewed } });
+  assert.equal(sent.status, 200, JSON.stringify(sent.data));
+  const mailpit = (process.env.SNAPCLAIM_MAILPIT ?? 'http://localhost:8025').replace(/\/$/, '');
+  const found = await (await fetch(`${mailpit}/api/v1/search?query=${encodeURIComponent('to:' + sent.data.to)}`)).json();
+  const mail = await (await fetch(`${mailpit}/api/v1/message/${found.messages[0].ID}`)).json();
+  assert.ok(mail.Text.includes(noteText), 'the newest mail to accounts is this one');
+  assert.ok(mail.Subject.includes(ravi.user.full_name), `subject names the person: ${mail.Subject}`);
+  assert.ok(mail.HTML.includes('<table') && mail.HTML.includes(`#${claim.claim_no}`), 'the mail carries the table with the claim in it');
+  assert.equal(mail.ReplyTo?.[0]?.Address, director.user.email, 'replies go to whoever sent it');
+  const row = (await call('GET', `/api/v1/months/${period}`, { token: director.access_token })).data.by_employee.find((e) => e.employee_id === ravi.user.id);
+  assert.ok(row.accounts_sent_at, 'the month shows it as sent');
+  log(`Sent ${ravi.user.full_name}'s ${preview.data.claim_count} approved claim(s) to ${sent.data.to} as a table: "${mail.Subject}"`);
+} else {
+  assert.ok(['mail_off', 'accounts_email_missing'].includes(stale.data.error.code), 'without mail or an accounts address, sending says so');
+  log('Send to accounts previews the table and refuses to send without mail set up');
+}
+
 const close = await call('POST', `/api/v1/months/${period}/close`, { token: director.access_token, body: { note: 'Reviewed' } });
 assert.equal(close.status, 200);
 log(`Month closed: ${close.data.newly_cleared} newly cleared, ${close.data.cleared_total} total, ${close.data.still_pending} still pending`);

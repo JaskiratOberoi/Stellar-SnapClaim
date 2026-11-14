@@ -68,6 +68,8 @@ Production on this server: **https://expense.genomicslab.in** — compose projec
 
 **Forgot password.** The sign-in screen has a "Forgot password?" link. With `SNAPCLAIM_SMTP_*` set in `deploy/.env` (see `.env.example`; the link uses `SNAPCLAIM_PUBLIC_URL`, or `SNAPCLAIM_PUBLIC_API_URL` when that is unset) it mails a one-time link, good for 30 minutes, that opens `/reset-password`. Without SMTP the request becomes a flag on the People screen for whoever may reset that person's password; a lone super admin then has nobody to ask, so set SMTP up. The answer is the same whether or not the address has an account. In dev, mail lands in Mailpit at http://localhost:8025.
 
+**Send to accounts.** On Month-end review each person's row has a "Send to accounts" button (admins and super admins). It opens a review sheet with that person's approved and cleared claims for the month as a table; sending mails the same table to `SNAPCLAIM_ACCOUNTS_EMAIL` through the SMTP settings above, with Reply-To set to whoever sent it. Claims still awaiting approval are left out and the mail says so. Each send is recorded (`accounts_dispatch`, and the audit trail), so the row shows when it was sent and whether the approved total changed afterwards. If the claims move between the review and the send, nothing is mailed and the sheet reloads.
+
 **Updates and the changelog.** The web build registers a service worker stamped at image build time. After a redeploy, open copies of the app show an update dialog listing what changed, read from `app/public/changelog.json`. Add an entry at the top of that file with every deploy people will notice; a deploy without one shows "Fixes and small improvements".
 
 ## API sketch

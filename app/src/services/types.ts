@@ -152,12 +152,36 @@ export type MonthDetail = {
     manager_name: string | null;
     claims: number;
     pending: number;
+    /** Approved or cleared claims: what a summary for accounts would list. */
+    payable: number;
     approved_amount: number;
     pending_amount: number;
     rejected_amount: number;
+    /** When this person's month last went to accounts, and the total it carried. */
+    accounts_sent_at: string | null;
+    accounts_sent_total: number | null;
   }[];
   by_category: { category: string; claims: number; approved_amount: number; pending_amount: number }[];
   flagged: Claim[];
 };
 
-export type ApprovalQueue = { items: Claim[]; total: number; total_amount: number; flagged: number };
+/** One person's approved claims for a month, as they will be mailed to accounts. */
+export type AccountsSummary = {
+  period: string;
+  /** The accounts mailbox; null when the server has none set. */
+  to: string | null;
+  /** False when the server cannot send mail or has no accounts address. */
+  mail_ready: boolean;
+  subject: string;
+  employee: { id: string; full_name: string; employee_code: string | null; department: string | null; manager_name: string | null };
+  currency: string;
+  rows: { claim_no: number; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; amount: number; approved_by: string | null }[];
+  claim_count: number;
+  total: number;
+  pending: number;
+  pending_amount: number;
+  rejected: number;
+  last_sent: { sent_at: string; sent_by_name: string | null; to_email: string; claim_count: number; total_amount: number } | null;
+};
+
+export type ApprovalQueue ={ items: Claim[]; total: number; total_amount: number; flagged: number };

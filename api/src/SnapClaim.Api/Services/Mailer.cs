@@ -5,14 +5,19 @@ using System.Text;
 namespace SnapClaim.Api.Services;
 
 /// <summary>
-/// Outgoing mail over SMTP, for the one message the app sends: a password
-/// reset link. Off unless SNAPCLAIM_SMTP_HOST, a From address and the site's
-/// public URL are all set; with it off, a forgotten password goes to the
-/// person's administrators instead.
+/// Outgoing mail over SMTP, for the two messages the app sends: a password
+/// reset link, and a person's month of approved claims for the accounts
+/// mailbox. Off unless SNAPCLAIM_SMTP_HOST and a From address are set; with it
+/// off, a forgotten password goes to the person's administrators instead and
+/// "Send to accounts" says mail is not set up.
 /// </summary>
 public sealed class Mailer(SnapClaimOptions options, ILogger<Mailer> log)
 {
-    public bool Enabled => options.SmtpHost.Length > 0 && options.SmtpFrom.Length > 0 && options.PublicUrl.Length > 0;
+    /// <summary>Mail can leave the building.</summary>
+    public bool CanSend => options.SmtpHost.Length > 0 && options.SmtpFrom.Length > 0;
+
+    /// <summary>Reset links can be mailed: that also needs the site's own address to link to.</summary>
+    public bool Enabled => CanSend && options.PublicUrl.Length > 0;
 
     /// <summary>Sends without making the caller wait, so the response time says nothing about whether the address exists.</summary>
     public void SendResetLinkInBackground(string to, string name, string token, string company)
@@ -52,7 +57,8 @@ public sealed class Mailer(SnapClaimOptions options, ILogger<Mailer> log)
         return await Send(to, name, "Reset your SnapClaim password", text, html);
     }
 
-    private async Task<bool> Send(string to, string name, string subject, string text, string html)
+    /// <summary>Sends one message, plain text with an HTML alternative. False (and a log line) when the server refuses it.</summary>
+    public async Task<bool> Send(string to, string name, string subject, string text, string html, MailAddress? replyTo = null)
     {
         try
         {
@@ -66,6 +72,7 @@ public sealed class Mailer(SnapClaimOptions options, ILogger<Mailer> log)
                 IsBodyHtml = false,
             };
             message.To.Add(new MailAddress(to, name));
+            if (replyTo is not null) message.ReplyToList.Add(replyTo);
             message.AlternateViews.Add(AlternateView.CreateAlternateViewFromString(html, Encoding.UTF8, "text/html"));
             using var smtp = new SmtpClient(options.SmtpHost, options.SmtpPort) { EnableSsl = options.SmtpTls, Timeout = 20_000 };
             if (options.SmtpUser.Length > 0) smtp.Credentials = new NetworkCredential(options.SmtpUser, options.SmtpPassword);

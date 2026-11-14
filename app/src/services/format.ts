@@ -12,6 +12,21 @@ export function formatMoney(amount: number, currency = 'INR'): string {
   }
 }
 
+/** Money to the paisa, always: for a table of amounts that must add up by eye. */
+export function formatMoneyExact(amount: number, currency = 'INR'): string {
+  try {
+    return new Intl.NumberFormat(currency === 'INR' ? 'en-IN' : undefined, { style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount);
+  } catch {
+    return `${currency} ${amount.toFixed(2)}`;
+  }
+}
+
+/** A day within a known month: "3 Nov". */
+export function formatDay(iso: string): string {
+  const d = parseIsoDate(iso) ?? new Date(iso);
+  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+}
+
 export function formatNumber(amount: number): string {
   return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(amount);
 }

@@ -23,7 +23,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WIN_ROOT="$(cd "$ROOT" && pwd -W 2>/dev/null || echo "$ROOT")"
 PORT="${SNAPCLAIM_DEV_PORT:-8097}"
 
-ENV_ARGS='SNAPCLAIM_DB_CONNECTION="Host=snapclaim-db-dev;Database=snapclaim;Username=snapclaim;Password=snapclaim" SNAPCLAIM_JWT_SIGNING_KEY="dev-only-signing-key-change-me-0123456789abcdef" SNAPCLAIM_SQL_DIR=/src/db/sql SNAPCLAIM_SEED_DIR=/src/db/seed SNAPCLAIM_SEED_DEV=true SNAPCLAIM_OCR_URL=http://snapclaim-ocr-dev:8080 SNAPCLAIM_SMTP_HOST=snapclaim-mail-dev SNAPCLAIM_SMTP_PORT=1025 SNAPCLAIM_SMTP_TLS=false SNAPCLAIM_SMTP_FROM=snapclaim@snapclaim.local SNAPCLAIM_PUBLIC_URL=http://localhost:8081 ASPNETCORE_ENVIRONMENT=Development'
+ENV_ARGS='SNAPCLAIM_DB_CONNECTION="Host=snapclaim-db-dev;Database=snapclaim;Username=snapclaim;Password=snapclaim" SNAPCLAIM_JWT_SIGNING_KEY="dev-only-signing-key-change-me-0123456789abcdef" SNAPCLAIM_SQL_DIR=/src/db/sql SNAPCLAIM_SEED_DIR=/src/db/seed SNAPCLAIM_SEED_DEV=true SNAPCLAIM_OCR_URL=http://snapclaim-ocr-dev:8080 SNAPCLAIM_SMTP_HOST=snapclaim-mail-dev SNAPCLAIM_SMTP_PORT=1025 SNAPCLAIM_SMTP_TLS=false SNAPCLAIM_SMTP_FROM=snapclaim@snapclaim.local SNAPCLAIM_PUBLIC_URL=http://localhost:8081 SNAPCLAIM_ACCOUNTS_EMAIL=accounts@snapclaim.local ASPNETCORE_ENVIRONMENT=Development'
 if [ -f "$ROOT/api/.env.dev" ]; then
   # KEY=value lines only; quotes optional.
   while IFS='=' read -r k v; do

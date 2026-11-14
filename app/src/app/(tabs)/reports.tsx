@@ -1,4 +1,4 @@
-import { useFocusEffect } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useCallback, useState } from 'react';
 import { StyleSheet, useWindowDimensions, View } from 'react-native';
@@ -83,7 +83,7 @@ export default function ReportsScreen() {
   const max = data ? Math.max(...data.by_category.map((x) => x.approved_amount + x.pending_amount), 1) : 1;
 
   return (
-    <Screen title="Month-end review" subtitle="The month by person and by category. Export the workbook, then close it to clear what was approved." scroll>
+    <Screen title="Month-end review" subtitle="The month by person and by category. Send each person's approved claims to accounts, export the workbook, then close the month." scroll>
       <>
         <GuideTarget id="month-nav" style={[styles.nav, { borderColor: theme.border }]}>
           <Tap accessibilityRole="button" accessibilityLabel="Previous month" scale={0.88} hitSlop={8} onPress={() => setPeriod(shiftPeriod(period, -1))} style={styles.navButton}>
@@ -164,25 +164,51 @@ export default function ReportsScreen() {
                 </Card>
               ) : (
                 <Card style={styles.table}>
-                  {data.by_employee.map((e, i) => (
-                    <View key={e.employee_id} style={[styles.tr, { borderBottomColor: theme.border, borderBottomWidth: i === data.by_employee.length - 1 ? 0 : StyleSheet.hairlineWidth }]}>
-                      <View style={styles.tdName}>
-                        <ThemedText type="medium" numberOfLines={1}>
-                          {e.full_name}
-                        </ThemedText>
-                        <ThemedText type="small" themeColor="textMuted" numberOfLines={1}>
-                          {[e.employee_code, e.department, e.manager_name ? `→ ${e.manager_name}` : null].filter(Boolean).join(' · ')}
-                        </ThemedText>
+                  {data.by_employee.map((e, i) => {
+                    // Where this person's month stands with accounts: not sent, sent, or sent and since changed.
+                    const sent = e.accounts_sent_at !== null;
+                    const changed = sent && Math.abs((e.accounts_sent_total ?? 0) - e.approved_amount) >= 0.005;
+                    const state = e.payable === 0 ? 'Nothing approved to send yet' : !sent ? 'Not sent to accounts yet' : changed ? `Changed since it was sent on ${formatDateTime(e.accounts_sent_at)}` : `Sent to accounts on ${formatDateTime(e.accounts_sent_at)}`;
+                    const stateColor = e.payable === 0 || !sent ? theme.textMuted : changed ? theme.warning : theme.success;
+                    return (
+                      <View key={e.employee_id} style={[styles.tr, { borderBottomColor: theme.border, borderBottomWidth: i === data.by_employee.length - 1 ? 0 : StyleSheet.hairlineWidth }]}>
+                        <View style={styles.trTop}>
+                          <View style={styles.tdName}>
+                            <ThemedText type="medium" numberOfLines={1}>
+                              {e.full_name}
+                            </ThemedText>
+                            <ThemedText type="small" themeColor="textMuted" numberOfLines={1}>
+                              {[e.employee_code, e.department, e.manager_name ? `→ ${e.manager_name}` : null].filter(Boolean).join(' · ')}
+                            </ThemedText>
+                          </View>
+                          <View style={styles.tdAmount}>
+                            <ThemedText style={styles.amount}>{formatMoney(e.approved_amount, currency)}</ThemedText>
+                            <ThemedText type="caption" themeColor="textMuted">
+                              {pluralise(e.claims, 'claim')}
+                              {e.pending ? ` · ${e.pending} pending` : ''}
+                            </ThemedText>
+                          </View>
+                        </View>
+                        <View style={styles.trSend}>
+                          <View style={styles.sendState}>
+                            {sent && !changed && e.payable > 0 ? <SymbolView name={{ ios: 'checkmark.circle.fill', android: 'check_circle', web: 'check_circle' }} size={14} tintColor={stateColor} /> : null}
+                            <ThemedText type="caption" style={[styles.sendStateText, { color: stateColor }]}>
+                              {state}
+                            </ThemedText>
+                          </View>
+                          {e.payable > 0 ? (
+                            <Button
+                              title={sent && !changed ? 'Send again' : 'Send to accounts'}
+                              variant="secondary"
+                              compact
+                              icon={{ ios: 'paperplane', android: 'send', web: 'send' }}
+                              onPress={() => router.push({ pathname: '/accounts/[employee]', params: { employee: e.employee_id, period } })}
+                            />
+                          ) : null}
+                        </View>
                       </View>
-                      <View style={styles.tdAmount}>
-                        <ThemedText style={styles.amount}>{formatMoney(e.approved_amount, currency)}</ThemedText>
-                        <ThemedText type="caption" themeColor="textMuted">
-                          {pluralise(e.claims, 'claim')}
-                          {e.pending ? ` · ${e.pending} pending` : ''}
-                        </ThemedText>
-                      </View>
-                    </View>
-                  ))}
+                    );
+                  })}
                 </Card>
               )}
 
@@ -238,7 +264,11 @@ const styles = StyleSheet.create({
   notice: { paddingHorizontal: Spacing.three, paddingTop: Spacing.two, lineHeight: 20 },
   table: { gap: 0, paddingVertical: Spacing.one },
   emptyCard: { alignItems: 'center', gap: 0 },
-  tr: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two, paddingVertical: Spacing.two + Spacing.half },
+  tr: { gap: Spacing.two, paddingVertical: Spacing.two + Spacing.half },
+  trTop: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
+  trSend: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.two, minHeight: 36 },
+  sendState: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: Spacing.one },
+  sendStateText: { flexShrink: 1 },
   tdName: { flex: 1, gap: Spacing.half },
   tdAmount: { alignItems: 'flex-end', gap: Spacing.half },
   amount: { fontFamily: Fonts.serif, fontSize: 20, lineHeight: 24, fontVariant: ['tabular-nums'] },

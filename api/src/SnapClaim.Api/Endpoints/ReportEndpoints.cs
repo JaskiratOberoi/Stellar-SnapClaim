@@ -1,3 +1,4 @@
+using System.Net.Mail;
 using System.Text.RegularExpressions;
 using Dapper;
 using SnapClaim.Api.Auth;
@@ -6,10 +7,11 @@ using SnapClaim.Api.Services;
 
 namespace SnapClaim.Api.Endpoints;
 
-/// <summary>Director's month-end: summary, Excel export, and the close that clears approved claims.</summary>
+/// <summary>Month-end: summary, Excel export, a person's approved claims mailed to accounts, and the close that clears approved claims.</summary>
 public static partial class ReportEndpoints
 {
     public sealed record CloseRequest(string? Note);
+    public sealed record SendRequest(string? Note, int? ExpectedCount, decimal? ExpectedTotal);
 
     [GeneratedRegex(@"^\d{4}-(0[1-9]|1[0-2])$")]
     private static partial Regex PeriodPattern();
@@ -70,12 +72,17 @@ public static partial class ReportEndpoints
                 SELECT e.id AS employee_id, e.full_name, e.employee_code, e.department, m.full_name AS manager_name,
                        count(*)::int AS claims,
                        count(*) FILTER (WHERE c.status = 'submitted')::int AS pending,
+                       count(*) FILTER (WHERE c.status IN ('approved','cleared'))::int AS payable,
                        coalesce(sum(c.amount) FILTER (WHERE c.status IN ('approved','cleared')), 0) AS approved_amount,
                        coalesce(sum(c.amount) FILTER (WHERE c.status = 'submitted'), 0) AS pending_amount,
-                       coalesce(sum(c.amount) FILTER (WHERE c.status = 'rejected'), 0) AS rejected_amount
+                       coalesce(sum(c.amount) FILTER (WHERE c.status = 'rejected'), 0) AS rejected_amount,
+                       s.sent_at AS accounts_sent_at, s.total_amount AS accounts_sent_total
                 FROM claim c JOIN app_user e ON e.id = c.employee_id LEFT JOIN app_user m ON m.id = e.manager_id
+                LEFT JOIN LATERAL (SELECT a.sent_at, a.total_amount FROM accounts_dispatch a
+                                   WHERE a.company_id = @companyId AND a.period = @period AND a.employee_id = e.id
+                                   ORDER BY a.sent_at DESC LIMIT 1) s ON true
                 WHERE c.company_id = @companyId AND c.period = @period AND c.status <> 'draft'
-                GROUP BY e.id, e.full_name, e.employee_code, e.department, m.full_name ORDER BY approved_amount DESC
+                GROUP BY e.id, e.full_name, e.employee_code, e.department, m.full_name, s.sent_at, s.total_amount ORDER BY approved_amount DESC
                 """, new { companyId = me.CompanyId, period });
             var byCategory = await conn.QueryAsync("""
                 SELECT coalesce(k.name, 'Uncategorised') AS category, count(*)::int AS claims,
@@ -99,6 +106,64 @@ public static partial class ReportEndpoints
             var safe = Regex.Replace(company, @"[^A-Za-z0-9]+", "-").Trim('-');
             await Audit.Log(conn, null, http, me, "month.export", "month", period, $"Exported the {period} workbook");
             return Results.File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"SnapClaim-{safe}-{period}.xlsx");
+        });
+
+        // Send to accounts, step one: the table a reviewer reads before anything is mailed.
+        g.MapGet("/{period}/accounts/{employeeId:guid}", async (string period, Guid employeeId, HttpContext http, Db db, AccountsSummary summaries, Mailer mailer, SnapClaimOptions options) =>
+        {
+            var me = Current.From(http.User);
+            CheckPeriod(period);
+            await using var conn = await db.Open();
+            var s = await summaries.Load(conn, me.CompanyId, employeeId, period) ?? throw ApiException.NotFound("Employee");
+            return Results.Ok(new
+            {
+                period,
+                to = options.AccountsEmail.Length > 0 ? options.AccountsEmail : null,
+                mail_ready = mailer.CanSend && options.AccountsEmail.Length > 0,
+                subject = AccountsSummary.Subject(s),
+                employee = new { id = s.Employee.Id, full_name = s.Employee.FullName, employee_code = s.Employee.EmployeeCode, department = s.Employee.Department, manager_name = s.Employee.ManagerName },
+                currency = s.Currency,
+                rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, amount = l.Amount, approved_by = l.ApprovedBy }),
+                claim_count = s.Lines.Count,
+                total = s.Total,
+                pending = s.Pending,
+                pending_amount = s.PendingAmount,
+                rejected = s.Rejected,
+                last_sent = s.LastSent is null ? null : new { sent_at = s.LastSent.SentAt, sent_by_name = s.LastSent.SentByName, to_email = s.LastSent.ToEmail, claim_count = s.LastSent.ClaimCount, total_amount = s.LastSent.TotalAmount },
+            });
+        });
+
+        // Step two: mail it. The caller says what they reviewed (count and total); if the claims moved since, nothing is sent.
+        g.MapPost("/{period}/accounts/{employeeId:guid}", async (string period, Guid employeeId, SendRequest? req, HttpContext http, Db db, AccountsSummary summaries, Mailer mailer, SnapClaimOptions options) =>
+        {
+            var me = Current.From(http.User);
+            CheckPeriod(period);
+            if (options.AccountsEmail.Length == 0) throw ApiException.Conflict("accounts_email_missing", "No accounts email address is set on the server yet");
+            if (!mailer.CanSend) throw ApiException.Conflict("mail_off", "Email is not set up on the server yet");
+            var note = string.IsNullOrWhiteSpace(req?.Note) ? null : req!.Note!.Trim();
+            if (note is { Length: > 1000 }) throw ApiException.Validation("Keep the note under 1000 characters");
+
+            await using var conn = await db.Open();
+            var s = await summaries.Load(conn, me.CompanyId, employeeId, period) ?? throw ApiException.NotFound("Employee");
+            if (s.Lines.Count == 0) throw ApiException.Validation("Nothing is approved for this person in this month yet");
+            if ((req?.ExpectedCount is int n && n != s.Lines.Count) || (req?.ExpectedTotal is decimal t && t != s.Total))
+                throw ApiException.Conflict("changed", "These claims changed while you were reviewing. Look at the table again before sending.");
+
+            var sender = await conn.QuerySingleAsync<(string email, string full_name)>("SELECT email::text, full_name FROM app_user WHERE id = @id", new { id = me.UserId });
+            MailAddress? replyTo = null;
+            try { replyTo = new MailAddress(sender.email, sender.full_name); } catch (FormatException) { }
+            var mail = summaries.Compose(s, sender.full_name, note);
+            if (!await mailer.Send(options.AccountsEmail, "Accounts", mail.Subject, mail.Text, mail.Html, replyTo))
+                throw new ApiException(502, "mail_failed", "The mail server did not accept the message, so nothing was sent. Try again in a minute.");
+
+            var sentAt = await conn.ExecuteScalarAsync<DateTime>("""
+                INSERT INTO accounts_dispatch(company_id, employee_id, period, sent_by, to_email, claim_count, total_amount, note)
+                VALUES (@companyId, @employeeId, @period, @userId, @to, @count, @total, @note) RETURNING sent_at
+                """, new { companyId = me.CompanyId, employeeId, period, userId = me.UserId, to = options.AccountsEmail, count = s.Lines.Count, total = s.Total, note });
+            await Audit.Log(conn, null, http, me, "accounts.send", "user", employeeId,
+                $"Sent {s.Employee.FullName}'s {period} claims to accounts ({s.Lines.Count} claim(s), {AccountsSummary.Money(s.Total, s.Currency)})",
+                new { period, to = options.AccountsEmail, claims = s.Lines.Count, total = s.Total, note });
+            return Results.Ok(new { ok = true, to = options.AccountsEmail, sent_at = sentAt, claim_count = s.Lines.Count, total = s.Total });
         });
 
         // Director's approval of the month: every approved claim becomes cleared. Idempotent; pending claims are left alone and reported.

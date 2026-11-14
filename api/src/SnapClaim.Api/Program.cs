@@ -23,6 +23,7 @@ builder.Services.AddSingleton<Bootstrap>();
 builder.Services.AddHttpClient<ReceiptExtractor>(c => c.Timeout = TimeSpan.FromSeconds(90)); // OCR on a CPU can take a while for a 12 MP photo
 builder.Services.AddSingleton<ExcelExporter>();
 builder.Services.AddSingleton<Mailer>();
+builder.Services.AddSingleton<AccountsSummary>();
 builder.Services.AddMemoryCache();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddOpenApi("v1");
