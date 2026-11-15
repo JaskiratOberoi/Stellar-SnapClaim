@@ -89,6 +89,13 @@ export const STATUS_LABEL: Record<ClaimStatus, string> = {
   cleared: 'Cleared',
 };
 
+/** "Priya Approver, then Meera Admin": who approves a person's claims, in order. Null when nobody is set. */
+export function approversPhrase(person: { approvers?: { full_name: string }[] | null; manager_name?: string | null } | null | undefined): string | null {
+  if (!person) return null;
+  const names = person.approvers?.length ? person.approvers.map((a) => a.full_name) : person.manager_name ? [person.manager_name] : [];
+  return names.length ? names.join(', then ') : null;
+}
+
 export function pluralise(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
 }

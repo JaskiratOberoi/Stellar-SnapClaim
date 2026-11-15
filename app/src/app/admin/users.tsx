@@ -14,7 +14,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { Presence } from '@/motion/presence';
 import { Tap } from '@/motion/tap';
 import { api, describeError } from '@/services/api';
-import { formatDateTime } from '@/services/format';
+import { approversPhrase, formatDateTime } from '@/services/format';
 import type { Role, User } from '@/services/types';
 
 const ROLES: { value: Role; label: string; tone: ToneName }[] = [
@@ -26,7 +26,9 @@ const ROLES: { value: Role; label: string; tone: ToneName }[] = [
 const roleOf = (role: Role) => ROLES.find((r) => r.value === role) ?? ROLES[0];
 const SENIOR: Role[] = ['admin', 'super_admin'];
 
-type Form = { email: string; full_name: string; role: Role; manager_id: string | null; employee_code: string; department: string; password: string; is_active: boolean };
+/** approver_ids: who approves this person's claims, in the order they do it. */
+type Form = { email: string; full_name: string; role: Role; approver_ids: string[]; employee_code: string; department: string; password: string; is_active: boolean };
+const MOST_APPROVERS = 5;
 /** A temporary password that reads aloud cleanly: no 0/O or 1/l. It is meant to be changed on first sign-in. */
 function temporaryPassword(): string {
   const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
@@ -36,7 +38,7 @@ function temporaryPassword(): string {
   return Array.from(pick, (n) => alphabet[n % alphabet.length]).join('');
 }
 
-const blank: Form = { email: '', full_name: '', role: 'employee', manager_id: null, employee_code: '', department: '', password: '', is_active: true };
+const blank: Form = { email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true };
 
 export default function UsersScreen() {
   const theme = useTheme();
@@ -63,15 +65,20 @@ export default function UsersScreen() {
     setForm(
       u === 'new'
         ? blank
-        : { email: u.email, full_name: u.full_name, role: u.role, manager_id: u.manager_id ?? null, employee_code: u.employee_code ?? '', department: u.department ?? '', password: '', is_active: u.is_active },
+        : { email: u.email, full_name: u.full_name, role: u.role, approver_ids: (u.approvers ?? []).map((a) => a.id), employee_code: u.employee_code ?? '', department: u.department ?? '', password: '', is_active: u.is_active },
     );
   };
+
+  // Tapping a person adds them as the next level; tapping again takes them out and the rest close up.
+  const toggleApprover = (id: string) =>
+    setForm((f) => ({ ...f, approver_ids: f.approver_ids.includes(id) ? f.approver_ids.filter((x) => x !== id) : f.approver_ids.length >= MOST_APPROVERS ? f.approver_ids : [...f.approver_ids, id] }));
+  const chainNames = form.approver_ids.map((id) => users.find((u) => u.id === id)?.full_name ?? 'Someone');
 
   const save = async () => {
     setBusy(true);
     setNotice(null);
     try {
-      const body = { ...form, employee_code: form.employee_code || null, department: form.department || null, password: form.password || null };
+      const body = { ...form, manager_id: form.approver_ids[0] ?? null, employee_code: form.employee_code || null, department: form.department || null, password: form.password || null };
       if (editing === 'new') await api('/api/v1/admin/users', { body });
       else if (editing) {
         await api(`/api/v1/admin/users/${editing.id}`, { method: 'PUT', body });
@@ -92,8 +99,8 @@ export default function UsersScreen() {
       title="People"
       subtitle={
         seniorRoles
-          ? 'Who files and who approves. The reporting line decides where a claim goes: approvers and admins decide on their direct reports; the super admin on anyone.'
-          : 'Onboard employees and approvers and set who approves their claims. Admins and super admins are looked after by the super admin.'
+          ? "Who files and who approves. A person's claims pass through their approvers in the order set here; the super admin can step in at any level."
+          : 'Onboard employees and approvers and set who approves their claims, and in what order. Admins and super admins are looked after by the super admin.'
       }
       back
       action={<Button title="Add person" compact icon={{ ios: 'plus', android: 'add', web: 'add' }} onPress={() => open('new')} />}>
@@ -121,16 +128,23 @@ export default function UsersScreen() {
                   ))}
                 </View>
                 <ThemedText type="label" themeColor="textMuted">
-                  Approves their claims
+                  Approvers, in order
                 </ThemedText>
                 <View style={styles.chips}>
-                  <Chip label="Nobody" selected={form.manager_id === null} onPress={() => setForm({ ...form, manager_id: null })} />
                   {approvers
                     .filter((a) => editing === 'new' || a.id !== editing.id)
-                    .map((a) => (
-                      <Chip key={a.id} label={a.full_name} selected={form.manager_id === a.id} onPress={() => setForm({ ...form, manager_id: a.id })} />
-                    ))}
+                    .map((a) => {
+                      const level = form.approver_ids.indexOf(a.id) + 1;
+                      return <Chip key={a.id} label={level ? `${level} · ${a.full_name}` : a.full_name} selected={level > 0} onPress={() => toggleApprover(a.id)} />;
+                    })}
                 </View>
+                <ThemedText type="small" themeColor="textSecondary">
+                  {chainNames.length === 0
+                    ? 'Nobody yet. Tap people in the order they should approve; tap again to take one out.'
+                    : chainNames.length === 1
+                      ? `${chainNames[0]} approves their claims. Tap someone else to add a second level.`
+                      : `${chainNames.join(', then ')}. A claim is approved once ${chainNames.length === 2 ? 'both' : `all ${chainNames.length}`} have approved it, in this order.`}
+                </ThemedText>
                 {editing !== 'new' && editing.reset_requested_at ? (
                   <View style={[styles.asked, { backgroundColor: theme.warningSoft }]}>
                     <SymbolView name={{ ios: 'key.fill', android: 'key', web: 'key' }} size={18} tintColor={theme.warning} />
@@ -218,7 +232,7 @@ export default function UsersScreen() {
                       {[u.employee_code, u.department, u.email].filter(Boolean).join(' · ')}
                     </ThemedText>
                     <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
-                      {u.manager_name ? `Claims go to ${u.manager_name}` : u.role === 'employee' ? 'No approver set' : 'Approves claims'}
+                      {approversPhrase(u) ? `Claims go to ${approversPhrase(u)}` : 'No approver set'}
                       {u.is_active ? '' : ' · Inactive'}
                       {editable ? '' : ' · Super admin only'}
                     </ThemedText>

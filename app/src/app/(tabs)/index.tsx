@@ -24,7 +24,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { Reveal } from '@/motion/reveal';
 import { Tap } from '@/motion/tap';
 import { api } from '@/services/api';
-import { currentPeriod, formatMoney, pluralise, toIso } from '@/services/format';
+import { approversPhrase, currentPeriod, formatMoney, pluralise, toIso } from '@/services/format';
 import type { Claim, ClaimStatus } from '@/services/types';
 
 type Filter = 'all' | ClaimStatus;
@@ -71,11 +71,13 @@ export default function TodayScreen() {
   const dateLine = `${now.toLocaleDateString('en-GB', { weekday: 'long' })} ${now.getDate()} ${now.toLocaleDateString('en-GB', { month: 'long' })}`;
   const firstName = user?.full_name.split(' ')[0] ?? '';
 
+  const goesTo = approversPhrase(user);
+
   // The welcome tour, the first time this person lands here with their claims loaded.
   const tour = useMemo(
-    () => (user ? homeTour({ firstName, managerName: user.manager_name ?? null, hasCap: cap !== null, approves: can('claims.approve'), reviews: can('months.review'), extraction: extractionEnabled }) : null),
+    () => (user ? homeTour({ firstName, approvers: goesTo, hasCap: cap !== null, approves: can('claims.approve'), reviews: can('months.review'), extraction: extractionEnabled }) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [user?.id, firstName, user?.manager_name, cap, extractionEnabled],
+    [user?.id, firstName, goesTo, cap, extractionEnabled],
   );
   useTourOnce(tour, list.data !== null);
 
@@ -125,7 +127,7 @@ export default function TodayScreen() {
               format={whole}
               unit={`/ ${pluralise(items.length, 'claim')}`}
               fraction={items.length ? pending.length / items.length : 0}
-              note={user?.manager_name ? `Goes to ${user.manager_name}` : 'No approver set'}
+              note={goesTo ? `Goes to ${goesTo}` : 'No approver set'}
               delay={60}
             />
             </GuideTarget>

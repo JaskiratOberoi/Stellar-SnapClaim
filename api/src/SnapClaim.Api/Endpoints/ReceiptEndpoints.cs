@@ -175,7 +175,7 @@ public static class ReceiptEndpoints
         if (row.ClaimId is null) throw ApiException.Forbidden();
         if (!me.IsApprover) throw ApiException.Forbidden();
         var ok = await conn.ExecuteScalarAsync<bool>(
-            "SELECT EXISTS(SELECT 1 FROM claim c JOIN app_user e ON e.id = c.employee_id WHERE c.id = @claimId AND e.manager_id = @userId)",
+            "SELECT EXISTS(SELECT 1 FROM claim_approval s WHERE s.claim_id = @claimId AND s.approver_id = @userId)",
             new { claimId = row.ClaimId, userId = me.UserId });
         if (!ok) throw ApiException.Forbidden();
     }

@@ -24,8 +24,11 @@ export type User = {
   employee_code?: string | null;
   department?: string | null;
   role: Role;
+  /** The first approver; kept for older data. */
   manager_id?: string | null;
   manager_name?: string | null;
+  /** Who approves this person's claims, in order. A claim is approved once each of them has approved it. */
+  approvers?: { id: string; full_name: string }[];
   is_active: boolean;
   capabilities: string[];
   /** Set for administrators only: when this person asked for a new password, while that request is open. */
@@ -105,14 +108,31 @@ export type Claim = {
   decision_note: string | null;
   cleared_at: string | null;
   receipt_count: number;
+  /** How many approvers the claim passes through; 0 when it has none and waits for a super admin. */
+  approval_levels: number;
+  /** While submitted: the level it is waiting at and whose that is. Null once decided. */
+  waiting_level: number | null;
+  waiting_on_id: string | null;
+  waiting_on_name: string | null;
   created_at: string;
   updated_at: string;
+};
+
+/** One level of a claim's approval. decided_by_name is set only when someone else (the super admin) decided it for the approver. */
+export type ApprovalStep = {
+  level: number;
+  approver_id: string;
+  approver_name: string;
+  status: 'pending' | 'approved' | 'rejected';
+  decided_by_name: string | null;
+  decided_at: string | null;
+  note: string | null;
 };
 
 export type ClaimLine = { id?: string; description: string; quantity: number | null; unit_price: number | null; amount: number };
 export type ClaimEvent = { id: string; action: string; note: string | null; actor_name: string | null; created_at: string };
 
-export type ClaimDetail = { claim: Claim; lines: ClaimLine[]; receipts: Receipt[]; events: ClaimEvent[]; permissions: ClaimPermissions };
+export type ClaimDetail = { claim: Claim; lines: ClaimLine[]; receipts: Receipt[]; approvals: ApprovalStep[]; events: ClaimEvent[]; permissions: ClaimPermissions };
 
 export type ClaimInput = {
   title: string;
@@ -150,6 +170,8 @@ export type MonthDetail = {
     employee_code: string | null;
     department: string | null;
     manager_name: string | null;
+    /** "Priya Approver, then Meera Admin"; null when nobody is set. */
+    approver_names: string | null;
     claims: number;
     pending: number;
     /** Approved or cleared claims: what a summary for accounts would list. */
@@ -173,11 +195,11 @@ export type AccountsSummary = {
   /** False when the server cannot send mail or has no accounts address. */
   mail_ready: boolean;
   subject: string;
-  employee: { id: string; full_name: string; employee_code: string | null; department: string | null; manager_name: string | null };
+  employee: { id: string; full_name: string; employee_code: string | null; department: string | null; approvers: string | null };
   currency: string;
   rows: { claim_no: number; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; amount: number; approved_by: string | null; receipts: number }[];
   /** The files that go with the mail; each path can be downloaded to look at first. */
-  attachments: { kind: 'xlsx' | 'pdf'; name: string; path: string }[];
+  attachments: MonthFile[];
   claim_count: number;
   total: number;
   pending: number;
@@ -186,4 +208,25 @@ export type AccountsSummary = {
   last_sent: { sent_at: string; sent_by_name: string | null; to_email: string; claim_count: number; total_amount: number } | null;
 };
 
-export type ApprovalQueue ={ items: Claim[]; total: number; total_amount: number; flagged: number };
+/** A file a reviewer can download: an Excel sheet or a PDF. */
+export type MonthFile = { kind: 'xlsx' | 'pdf'; name: string; path: string };
+
+/** One person's month for export: every claim they submitted, each with where it stands. Only approved claims count toward the total. */
+export type PersonExport = {
+  period: string;
+  employee: { id: string; full_name: string; employee_code: string | null; department: string | null; approvers: string | null };
+  currency: string;
+  /** detail: who approved it, who it is waiting on, or who rejected it and why. */
+  rows: { claim_no: number; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; detail: string; amount: number; receipts: number }[];
+  files: MonthFile[];
+  claim_count: number;
+  payable_count: number;
+  total: number;
+  pending: number;
+  pending_amount: number;
+  rejected: number;
+  rejected_amount: number;
+};
+
+/** items: claims the caller may decide. total, total_amount and flagged count those at their own level; elsewhere counts the rest, which only a super admin gets. */
+export type ApprovalQueue = { items: Claim[]; total: number; total_amount: number; flagged: number; elsewhere: number };

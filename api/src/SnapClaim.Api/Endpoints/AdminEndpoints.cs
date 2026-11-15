@@ -5,10 +5,11 @@ using SnapClaim.Api.Services;
 
 namespace SnapClaim.Api.Endpoints;
 
-/// <summary>Company administration: people, reporting lines, categories and the spending policy.</summary>
+/// <summary>Company administration: people and who approves their claims, categories and the spending policy.</summary>
 public static class AdminEndpoints
 {
-    public sealed record UserInput(string Email, string FullName, string Role, Guid? ManagerId, string? EmployeeCode, string? Department, string? Password, bool? IsActive);
+    /// <summary>ApproverIds is who approves this person's claims, in order. ManagerId is what older copies of the app send: the first approver only.</summary>
+    public sealed record UserInput(string Email, string FullName, string Role, Guid? ManagerId, string? EmployeeCode, string? Department, string? Password, bool? IsActive, List<Guid>? ApproverIds);
     public sealed record ResetPasswordRequest(string NewPassword);
     public sealed record CategoryInput(string Code, string Name, string? Icon, int? SortOrder, bool? IsActive);
     public sealed record RuleInput(Guid? CategoryId, decimal? MaxPerClaim, decimal? MaxPerMonth, decimal? ReceiptRequiredAbove, int? MaxDaysToSubmit, string? Notes);
@@ -37,15 +38,19 @@ public static class AdminEndpoints
             ValidateUser(input, creating: true);
             me.RequireMayAssign(input.Role);
             await using var conn = await db.Open();
-            await CheckManager(conn, me.CompanyId, input.ManagerId);
+            List<Guid> chain = input.ApproverIds ?? (input.ManagerId is { } m ? [m] : []);
+            await Approvals.Check(conn, me.CompanyId, null, chain);
             if (await conn.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM app_user WHERE email = @email)", new { email = input.Email.Trim() }))
                 throw ApiException.Conflict("email_taken", "A user with this email already exists");
+            await using var tx = await conn.BeginTransactionAsync();
             var id = await conn.ExecuteScalarAsync<Guid>("""
-                INSERT INTO app_user(company_id, email, full_name, employee_code, department, password_hash, role, manager_id)
-                VALUES (@companyId, @email, @name, @code, @dept, @hash, @role::user_role, @managerId) RETURNING id
-                """, new { companyId = me.CompanyId, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), hash = Bootstrap.Hash(input.Password!), role = input.Role, input.ManagerId });
+                INSERT INTO app_user(company_id, email, full_name, employee_code, department, password_hash, role)
+                VALUES (@companyId, @email, @name, @code, @dept, @hash, @role::user_role) RETURNING id
+                """, new { companyId = me.CompanyId, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), hash = Bootstrap.Hash(input.Password!), role = input.Role }, tx);
+            await Approvals.Save(conn, tx, id, chain, me.UserId);
+            await Audit.Log(conn, tx, http, me, "user.create", "user", id, $"Added {input.FullName.Trim()} ({input.Email.Trim()}) as {input.Role}", new { input.Role, approver_ids = chain, input.EmployeeCode, input.Department });
+            await tx.CommitAsync();
             var row = await conn.QuerySingleAsync<AuthEndpoints.UserRow>(AuthEndpoints.UserSql + " WHERE u.id = @id", new { id });
-            await Audit.Log(conn, null, http, me, "user.create", "user", id, $"Added {input.FullName.Trim()} ({input.Email.Trim()}) as {input.Role}", new { input.Role, input.ManagerId, input.EmployeeCode, input.Department });
             return Results.Created($"/api/v1/users/{id}", AuthEndpoints.Profile(row));
         });
 
@@ -54,21 +59,34 @@ public static class AdminEndpoints
             var me = Current.From(http.User);
             ValidateUser(input, creating: false);
             me.RequireMayAssign(input.Role);
-            if (input.ManagerId == id) throw ApiException.Validation("A user cannot be their own manager");
             await using var conn = await db.Open();
-            await CheckManager(conn, me.CompanyId, input.ManagerId);
             var existing = await conn.QuerySingleOrDefaultAsync<AuthEndpoints.UserRow>(AuthEndpoints.UserSql + " WHERE u.id = @id AND u.company_id = @companyId", new { id, companyId = me.CompanyId })
                 ?? throw ApiException.NotFound("User");
             me.RequireMayManage(existing.Role);
             if (id == me.UserId && (input.Role != me.Role || input.IsActive == false)) throw ApiException.Validation("You cannot demote or deactivate yourself");
             var roleChanged = existing.Role != input.Role || (input.IsActive is { } a && a != existing.IsActive);
+            // An older copy of the app sends only the first approver; unless that one changed, the rest of the order stands.
+            var named = await Approvals.Named(conn, id);
+            List<Guid> chain = input.ApproverIds ?? (input.ManagerId == existing.ManagerId ? named : input.ManagerId is { } m ? [m] : []);
+            var chainChanged = !chain.SequenceEqual(named);
+            if (chainChanged) await Approvals.Check(conn, me.CompanyId, id, chain);
+            // Someone who leaves, or becomes an employee, can no longer be anybody's approver.
+            var stopsApproving = existing.IsActive && existing.Role != Roles.Employee && (input.IsActive == false || input.Role == Roles.Employee);
+
+            await using var tx = await conn.BeginTransactionAsync();
             await conn.ExecuteAsync("""
-                UPDATE app_user SET email = @email, full_name = @name, employee_code = @code, department = @dept, role = @role::user_role, manager_id = @managerId,
+                UPDATE app_user SET email = @email, full_name = @name, employee_code = @code, department = @dept, role = @role::user_role,
                                     is_active = coalesce(@isActive, is_active), session_version = session_version + @bump, updated_at = now()
                 WHERE id = @id
-                """, new { id, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), role = input.Role, input.ManagerId, input.IsActive, bump = roleChanged ? 1 : 0 });
+                """, new { id, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), role = input.Role, input.IsActive, bump = roleChanged ? 1 : 0 }, tx);
+            // Claims still waiting move onto the new order; any that now need nobody else are approved.
+            var finished = chainChanged ? await Approvals.Save(conn, tx, id, chain, me.UserId) : 0;
+            if (stopsApproving) finished += await Approvals.Unseat(conn, tx, id, me.UserId);
+            await Audit.Log(conn, tx, http, me, input.IsActive == false && existing.IsActive ? "user.deactivate" : "user.update", "user", id,
+                $"Updated {input.FullName.Trim()}: {input.Role}{(input.IsActive == false ? ", inactive" : "")}{(existing.Role != input.Role ? $" (was {existing.Role})" : "")}{(chainChanged ? ", approvers changed" : "")}{(finished > 0 ? $"; {finished} waiting claim(s) needed nobody else and are approved" : "")}",
+                new { input.Role, approver_ids = chain, approvers_changed = chainChanged, input.IsActive, previous_role = existing.Role, claims_approved = finished });
+            await tx.CommitAsync();
             var row = await conn.QuerySingleAsync<AuthEndpoints.UserRow>(AuthEndpoints.UserSql + " WHERE u.id = @id", new { id });
-            await Audit.Log(conn, null, http, me, input.IsActive == false && existing.IsActive ? "user.deactivate" : "user.update", "user", id, $"Updated {input.FullName.Trim()}: {input.Role}{(input.IsActive == false ? ", inactive" : "")}{(existing.Role != input.Role ? $" (was {existing.Role})" : "")}", new { input.Role, input.ManagerId, input.IsActive, previous_role = existing.Role });
             return Results.Ok(AuthEndpoints.Profile(row));
         });
 
@@ -157,13 +175,5 @@ public static class AdminEndpoints
     private static void ValidateCategory(CategoryInput input)
     {
         if (string.IsNullOrWhiteSpace(input.Code) || string.IsNullOrWhiteSpace(input.Name)) throw ApiException.Validation("Code and name are required");
-    }
-
-    private static async Task CheckManager(Npgsql.NpgsqlConnection conn, Guid companyId, Guid? managerId)
-    {
-        if (managerId is null) return;
-        var role = await conn.ExecuteScalarAsync<string?>("SELECT role::text FROM app_user WHERE id = @id AND company_id = @companyId AND is_active", new { id = managerId, companyId });
-        if (role is null) throw ApiException.Validation("Manager not found");
-        if (role == Roles.Employee) throw ApiException.Validation("The approver must have the approver, admin or super admin role");
     }
 }

@@ -27,6 +27,7 @@ const EVENT_LABEL: Record<string, string> = {
   updated: 'Edited',
   submitted: 'Submitted for approval',
   withdrawn: 'Withdrawn to draft',
+  level_approved: 'Approved, sent on',
   approved: 'Approved',
   rejected: 'Rejected',
   cleared: 'Cleared at month-end',
@@ -75,6 +76,21 @@ export default function ClaimDetailScreen() {
   const p = data.permissions;
   const editable = p.can_edit;
   const canDecide = p.can_decide;
+  // The approvers this claim passes through, in order, and where it is among them.
+  const approvals = data.approvals ?? [];
+  const levels = approvals.length;
+  const at = claim.waiting_level;
+  const after = approvals.find((a) => at !== null && a.level > at && a.status === 'pending');
+  const standingIn = canDecide && claim.waiting_on_id !== null && claim.waiting_on_id !== user?.id;
+  const turn = !canDecide
+    ? null
+    : standingIn
+      ? `This is waiting on ${claim.waiting_on_name}${levels > 1 ? `, level ${at} of ${levels}` : ''}. If you decide it now, that counts as their decision.`
+      : levels < 2
+        ? null
+        : after
+          ? `You are level ${at} of ${levels}. After your approval it goes to ${after.approver_name}.`
+          : `You are the last of ${levels} approvers: your approval approves the claim.`;
 
   return (
     <Screen title={claim.title} subtitle={`Claim #${claim.claim_no}${mine ? '' : ` · ${claim.employee.full_name}`}`} back scroll>
@@ -88,7 +104,7 @@ export default function ClaimDetailScreen() {
                   Sent for approval
                 </ThemedText>
                 <ThemedText type="small" style={{ color: theme.success }}>
-                  {user?.manager_name ? `${user.manager_name} will see it in Approvals.` : 'Your approver will see it in Approvals.'} You will see the decision here.
+                  {claim.waiting_on_name ? `${claim.waiting_on_name} will see it in Approvals${levels > 1 ? ` first; it needs ${levels} approvals in all` : ''}.` : 'It will show in Approvals.'} You will see the decision here.
                 </ThemedText>
               </View>
             </View>
@@ -114,9 +130,65 @@ export default function ClaimDetailScreen() {
           {claim.tax_amount > 0 ? <Meta label="Tax included" value={formatMoney(claim.tax_amount, claim.currency)} /> : null}
           {!mine ? <Meta label="Employee" value={[claim.employee.full_name, claim.employee.employee_code, claim.employee.department].filter(Boolean).join(' · ')} /> : null}
           {claim.notes ? <Meta label="Notes" value={claim.notes} /> : null}
-          {claim.decision_note ? <Meta label={claim.status === 'rejected' ? 'Rejected because' : 'Manager note'} value={`${claim.decision_note} — ${claim.decided_by_name ?? ''}`} /> : null}
+          {claim.decision_note ? <Meta label={claim.status === 'rejected' ? 'Rejected because' : 'Approver note'} value={`${claim.decision_note} — ${claim.decided_by_name ?? ''}`} /> : null}
         </Card>
         </Reveal>
+
+        {claim.status !== 'draft' && levels > 0 ? (
+          <>
+            <SectionTitle>{levels > 1 ? `Approval, ${levels} levels` : 'Approval'}</SectionTitle>
+            <Card style={styles.steps}>
+              {approvals.map((a, i) => {
+                const current = claim.status === 'submitted' && a.level === at;
+                const ink = a.status === 'approved' ? theme.success : a.status === 'rejected' ? theme.danger : current ? theme.warning : theme.textMuted;
+                const ground = a.status === 'approved' ? theme.successSoft : a.status === 'rejected' ? theme.dangerSoft : current ? theme.warningSoft : theme.backgroundElement;
+                const when = a.decided_at ? formatDateTime(a.decided_at) : '';
+                const state =
+                  a.status === 'approved'
+                    ? `Approved ${when}${a.decided_by_name ? `, by ${a.decided_by_name} for them` : ''}`
+                    : a.status === 'rejected'
+                      ? `Rejected ${when}${a.decided_by_name ? `, by ${a.decided_by_name} for them` : ''}`
+                      : current
+                        ? a.approver_id === user?.id ? 'Waiting on you now' : 'Waiting on them now'
+                        : claim.status === 'submitted'
+                          ? `After level ${a.level - 1}`
+                          : 'Not reached';
+                return (
+                  <View key={a.level} style={[styles.step, { borderTopColor: theme.border, borderTopWidth: i === 0 ? 0 : StyleSheet.hairlineWidth }]}>
+                    <View style={[styles.stepMark, { backgroundColor: ground }]}>
+                      {a.status === 'approved' ? (
+                        <SymbolView name={{ ios: 'checkmark', android: 'check', web: 'check' }} size={14} tintColor={ink} />
+                      ) : a.status === 'rejected' ? (
+                        <SymbolView name={{ ios: 'xmark', android: 'close', web: 'close' }} size={14} tintColor={ink} />
+                      ) : (
+                        <ThemedText type="caption" style={{ color: ink, fontWeight: 600 }}>
+                          {a.level}
+                        </ThemedText>
+                      )}
+                    </View>
+                    <View style={styles.stepText}>
+                      <ThemedText type="medium" numberOfLines={1}>
+                        {a.approver_name}
+                      </ThemedText>
+                      <ThemedText type="small" style={{ color: a.status === 'pending' && !current ? theme.textMuted : ink }}>
+                        {state}
+                      </ThemedText>
+                      {a.note && a.status === 'approved' ? (
+                        <ThemedText type="small" themeColor="textSecondary">
+                          {a.note}
+                        </ThemedText>
+                      ) : null}
+                    </View>
+                  </View>
+                );
+              })}
+            </Card>
+          </>
+        ) : claim.status === 'submitted' ? (
+          <ThemedText type="small" themeColor="textSecondary" style={styles.hint}>
+            No approver is set for {mine ? 'you' : claim.employee.full_name}, so this waits for the super admin.
+          </ThemedText>
+        ) : null}
 
         {claim.policy_flags.length > 0 ? (
           <>
@@ -201,6 +273,11 @@ export default function ClaimDetailScreen() {
         ) : null}
         {canDecide ? (
           <View style={styles.decide}>
+            {turn ? (
+              <ThemedText type="small" themeColor="textSecondary" style={styles.turn}>
+                {turn}
+              </ThemedText>
+            ) : null}
             {rejecting ? <Field label="Reason for rejection" value={note} onChangeText={setNote} placeholder="Tell the employee what to fix" autoFocus /> : null}
             <View style={styles.actions}>
               <Button
@@ -229,7 +306,7 @@ export default function ClaimDetailScreen() {
         <View style={styles.timeline}>
           {events.map((e) => (
             <View key={e.id} style={styles.event}>
-              <View style={[styles.dot, { backgroundColor: e.action === 'rejected' ? theme.danger : e.action === 'approved' || e.action === 'cleared' ? theme.success : theme.textSecondary }]} />
+              <View style={[styles.dot, { backgroundColor: e.action === 'rejected' ? theme.danger : e.action === 'approved' || e.action === 'level_approved' || e.action === 'cleared' ? theme.success : theme.textSecondary }]} />
               <View style={styles.eventText}>
                 <ThemedText type="small">
                   {EVENT_LABEL[e.action] ?? e.action}
@@ -281,6 +358,11 @@ const styles = StyleSheet.create({
   lineAmt: { fontWeight: 600 },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two, paddingHorizontal: Spacing.three, paddingTop: Spacing.two },
   decide: { gap: Spacing.two, paddingTop: Spacing.two },
+  turn: { paddingHorizontal: Spacing.three },
+  steps: { gap: 0, paddingVertical: Spacing.one },
+  step: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.three, paddingVertical: Spacing.two + Spacing.half },
+  stepMark: { width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginTop: 2 },
+  stepText: { flex: 1, gap: 2 },
   timeline: { paddingHorizontal: Spacing.three, paddingTop: Spacing.two, gap: Spacing.two },
   event: { flexDirection: 'row', gap: Spacing.two, alignItems: 'flex-start' },
   dot: { width: 8, height: 8, borderRadius: 4, marginTop: 6 },

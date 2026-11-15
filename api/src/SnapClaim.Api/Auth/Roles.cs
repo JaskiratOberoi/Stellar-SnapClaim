@@ -4,10 +4,10 @@ namespace SnapClaim.Api.Auth;
 /// Roles as capability sets. A user has exactly one role.
 /// Keep in step with the user_role enum in db/sql/002_roles_and_audit.sql.
 ///
-///   super_admin  everything, including people, the policy and the audit trail
-///   admin        sees every claim; approves, rejects and edits its direct reports' claims; month-end; audit trail;
+///   super_admin  everything, including people, the policy and the audit trail; may step in at any approval level
+///   admin        sees every claim; approves, rejects and edits claims waiting at its level; month-end; audit trail;
 ///                onboards and looks after employees and approvers (never admins or super admins)
-///   approver     approves, rejects and edits its direct reports' submitted claims; files its own
+///   approver     approves, rejects and edits submitted claims waiting at its level; files its own
 ///   employee     files its own claims and may withdraw one before it is decided
 /// </summary>
 public static class Roles

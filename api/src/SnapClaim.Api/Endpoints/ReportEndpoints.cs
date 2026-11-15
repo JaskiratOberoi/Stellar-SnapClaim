@@ -7,7 +7,7 @@ using SnapClaim.Api.Services;
 
 namespace SnapClaim.Api.Endpoints;
 
-/// <summary>Month-end: summary, Excel export, a person's approved claims mailed to accounts, and the close that clears approved claims.</summary>
+/// <summary>Month-end: summary, one person's month as an Excel sheet and a PDF, their approved claims mailed to accounts, and the close that clears approved claims.</summary>
 public static partial class ReportEndpoints
 {
     public sealed record CloseRequest(string? Note);
@@ -68,8 +68,9 @@ public static partial class ReportEndpoints
             await using var conn = await db.Open();
             var month = await conn.QuerySingleOrDefaultAsync<MonthRow>(MonthSql + " WHERE p.period = @period GROUP BY p.period, mc.closed_at, u.full_name", new { companyId = me.CompanyId, period })
                 ?? new MonthRow { Period = period };
-            var byEmployee = await conn.QueryAsync("""
+            var byEmployee = await conn.QueryAsync($"""
                 SELECT e.id AS employee_id, e.full_name, e.employee_code, e.department, m.full_name AS manager_name,
+                       {Approvals.NamesSql} AS approver_names,
                        count(*)::int AS claims,
                        count(*) FILTER (WHERE c.status = 'submitted')::int AS pending,
                        count(*) FILTER (WHERE c.status IN ('approved','cleared'))::int AS payable,
@@ -96,16 +97,55 @@ public static partial class ReportEndpoints
             return Results.Ok(new { month, by_employee = byEmployee, by_category = byCategory, flagged = flagged.Select(ClaimEndpoints.Shape) });
         });
 
-        g.MapGet("/{period}/export.xlsx", async (string period, HttpContext http, Db db, ExcelExporter exporter) =>
+        // Export: one person's month, and nobody else's. Every claim they submitted, each with where it stands:
+        // approved, pending or rejected. Only approved claims count toward the payable total.
+        g.MapGet("/{period}/export/{employeeId:guid}", async (string period, Guid employeeId, HttpContext http, Db db, AccountsSummary summaries) =>
         {
             var me = Current.From(http.User);
             CheckPeriod(period);
             await using var conn = await db.Open();
-            var bytes = await exporter.MonthWorkbook(conn, me.CompanyId, period, me.Name);
-            var company = await conn.ExecuteScalarAsync<string>("SELECT name FROM company WHERE id = @id", new { id = me.CompanyId }) ?? "SnapClaim";
-            var safe = Regex.Replace(company, @"[^A-Za-z0-9]+", "-").Trim('-');
-            await Audit.Log(conn, null, http, me, "month.export", "month", period, $"Exported the {period} workbook");
-            return Results.File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"SnapClaim-{safe}-{period}.xlsx");
+            var s = await summaries.Load(conn, me.CompanyId, employeeId, period, everything: true) ?? throw ApiException.NotFound("Employee");
+            return Results.Ok(new
+            {
+                period,
+                employee = new { id = s.Employee.Id, full_name = s.Employee.FullName, employee_code = s.Employee.EmployeeCode, department = s.Employee.Department, approvers = s.Employee.Approvers },
+                currency = s.Currency,
+                rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, detail = l.Detail, amount = l.Amount, receipts = l.ReceiptCount }),
+                files = new object[]
+                {
+                    new { kind = "xlsx", name = AccountsFiles.XlsxName(s), path = $"/api/v1/months/{period}/export/{employeeId}/summary.xlsx" },
+                    new { kind = "pdf", name = AccountsFiles.PdfName(s), path = $"/api/v1/months/{period}/export/{employeeId}/receipts.pdf" },
+                },
+                claim_count = s.Lines.Count,
+                payable_count = s.Payable.Count,
+                total = s.Total,
+                pending = s.Pending,
+                pending_amount = s.PendingAmount,
+                rejected = s.Rejected,
+                rejected_amount = s.RejectedAmount,
+            });
+        });
+
+        g.MapGet("/{period}/export/{employeeId:guid}/summary.xlsx", async (string period, Guid employeeId, HttpContext http, Db db, AccountsSummary summaries, AccountsFiles files) =>
+        {
+            var me = Current.From(http.User);
+            CheckPeriod(period);
+            await using var conn = await db.Open();
+            var s = await summaries.Load(conn, me.CompanyId, employeeId, period, everything: true) ?? throw ApiException.NotFound("Employee");
+            var bytes = files.Workbook(s, me.Name);
+            await Audit.Log(conn, null, http, me, "month.export", "user", employeeId, $"Exported {s.Employee.FullName}'s {period} claims as an Excel sheet", new { period, claims = s.Lines.Count });
+            return Results.File(bytes, AccountsFiles.XlsxType, AccountsFiles.XlsxName(s));
+        });
+
+        g.MapGet("/{period}/export/{employeeId:guid}/receipts.pdf", async (string period, Guid employeeId, HttpContext http, Db db, AccountsSummary summaries, AccountsFiles files) =>
+        {
+            var me = Current.From(http.User);
+            CheckPeriod(period);
+            await using var conn = await db.Open();
+            var s = await summaries.Load(conn, me.CompanyId, employeeId, period, everything: true) ?? throw ApiException.NotFound("Employee");
+            var bytes = await files.Pdf(conn, s, me.Name);
+            await Audit.Log(conn, null, http, me, "month.export", "user", employeeId, $"Exported {s.Employee.FullName}'s {period} claims as a PDF with receipts", new { period, claims = s.Lines.Count });
+            return Results.File(bytes, AccountsFiles.PdfType, AccountsFiles.PdfName(s));
         });
 
         // Send to accounts, step one: the table a reviewer reads before anything is mailed.
@@ -121,7 +161,7 @@ public static partial class ReportEndpoints
                 to = options.AccountsEmail.Length > 0 ? options.AccountsEmail : null,
                 mail_ready = mailer.CanSend && options.AccountsEmail.Length > 0,
                 subject = AccountsSummary.Subject(s),
-                employee = new { id = s.Employee.Id, full_name = s.Employee.FullName, employee_code = s.Employee.EmployeeCode, department = s.Employee.Department, manager_name = s.Employee.ManagerName },
+                employee = new { id = s.Employee.Id, full_name = s.Employee.FullName, employee_code = s.Employee.EmployeeCode, department = s.Employee.Department, approvers = s.Employee.Approvers },
                 currency = s.Currency,
                 rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, amount = l.Amount, approved_by = l.ApprovedBy, receipts = l.ReceiptCount }),
                 // What will travel with the mail; each can be opened from the review screen first.

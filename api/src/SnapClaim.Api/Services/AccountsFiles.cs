@@ -13,10 +13,11 @@ using SkiaSharp;
 namespace SnapClaim.Api.Services;
 
 /// <summary>
-/// The two files that travel with "Send to accounts": an Excel sheet of the
-/// person's approved claims (date, expense, type, amount, receipt Y/N), and a
-/// PDF with one page per receipt, the claim's details on top and the receipt
-/// below. Both are built from the same summary the reviewer reads.
+/// One person's month as two files: an Excel sheet of their claims (date,
+/// expense, type, amount, receipt Y/N), and a PDF with one page per receipt,
+/// the claim's details on top and the receipt below. Both are built from the
+/// same summary the reviewer reads. For "Send to accounts" that is the approved
+/// claims; for an export it is every submitted claim, each with its status.
 /// </summary>
 public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
 {
@@ -43,7 +44,7 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
     public static string FileStem(AccountsSummary.Summary s)
     {
         var name = NotFileSafe().Replace(s.Employee.FullName, "-").Trim('-');
-        return $"Expense-claims-{(name.Length > 0 ? name : "employee")}-{s.Period}";
+        return $"{(s.Everything ? "Expenses" : "Expense-claims")}-{(name.Length > 0 ? name : "employee")}-{s.Period}";
     }
 
     public static string XlsxName(AccountsSummary.Summary s) => FileStem(s) + ".xlsx";
@@ -67,7 +68,8 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         var muted = XLColor.FromHtml("#6B675F");
         var rule = XLColor.FromHtml("#D9D4CA");
 
-        w.Cell(1, 1).Value = "Expense claims for payment";
+        var all = s.Everything;
+        w.Cell(1, 1).Value = all ? "Expense claims" : "Expense claims for payment";
         w.Cell(1, 1).Style.Font.SetBold().Font.SetFontSize(14);
         var who = string.IsNullOrWhiteSpace(s.Employee.EmployeeCode) ? s.Employee.FullName : $"{s.Employee.FullName} ({s.Employee.EmployeeCode})";
         w.Cell(2, 1).Value = $"{who}, {AccountsSummary.MonthName(s.Period)}";
@@ -75,7 +77,11 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         w.Cell(3, 1).Style.Font.SetFontColor(muted);
 
         const int head = 5;
-        string[] headers = ["Date", "Expense", "Type", $"Amount ({s.Currency})", "Receipt attached (Y/N)", "Claim no."];
+        // An export adds where each claim stands; the sheet for accounts lists only approved claims, so it has no need to.
+        string[] headers = all
+            ? ["Date", "Expense", "Type", $"Amount ({s.Currency})", "Status", "Approval", "Receipt attached (Y/N)", "Claim no."]
+            : ["Date", "Expense", "Type", $"Amount ({s.Currency})", "Receipt attached (Y/N)", "Claim no."];
+        int cReceipt = all ? 7 : 5, cNo = all ? 8 : 6;
         for (var i = 0; i < headers.Length; i++) w.Cell(head, i + 1).Value = headers[i];
         var headRange = w.Range(head, 1, head, headers.Length);
         headRange.Style.Font.SetBold().Font.SetFontColor(ink).Fill.SetBackgroundColor(XLColor.FromHtml("#EFECE5"));
@@ -90,23 +96,47 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
             w.Cell(row, 2).Value = string.IsNullOrWhiteSpace(l.Vendor) ? l.Title : $"{l.Title} ({l.Vendor})";
             w.Cell(row, 3).Value = l.Category;
             w.Cell(row, 4).Value = l.Amount;
-            w.Cell(row, 5).Value = l.ReceiptCount > 0 ? "Y" : "N";
-            w.Cell(row, 6).Value = l.ClaimNo;
+            if (all)
+            {
+                w.Cell(row, 5).Value = l.Word;
+                w.Cell(row, 6).Value = l.Detail;
+                if (!l.IsPayable) w.Range(row, 4, row, 6).Style.Font.SetFontColor(l.Status == "rejected" ? muted : XLColor.FromHtml("#8A5A06"));
+            }
+            w.Cell(row, cReceipt).Value = l.ReceiptCount > 0 ? "Y" : "N";
+            w.Cell(row, cNo).Value = l.ClaimNo;
             w.Range(row, 1, row, headers.Length).Style.Border.SetBottomBorder(XLBorderStyleValues.Hair).Border.SetBottomBorderColor(rule);
             row++;
         }
         var last = row - 1;
-        w.Cell(row, 3).Value = s.Lines.Count == 1 ? "Total, 1 claim" : $"Total, {s.Lines.Count} claims";
-        if (s.Lines.Count > 0) w.Cell(row, 4).FormulaA1 = $"SUM(D{head + 1}:D{last})";
-        else w.Cell(row, 4).Value = 0;
+        static string Count(int n) => n == 1 ? "1 claim" : $"{n} claims";
+        if (!all)
+        {
+            w.Cell(row, 3).Value = $"Total, {Count(s.Lines.Count)}";
+            if (s.Lines.Count > 0) w.Cell(row, 4).FormulaA1 = $"SUM(D{head + 1}:D{last})";
+            else w.Cell(row, 4).Value = 0;
+        }
+        else
+        {
+            // Three totals, each a formula over the Status column, so the sheet still adds up if someone edits it.
+            string Sum(params string[] words) => s.Lines.Count == 0 ? "0" : string.Join("+", words.Select(word => $"SUMIF(E{head + 1}:E{last},\"{word}\",D{head + 1}:D{last})"));
+            w.Cell(row, 3).Value = $"Approved, payable ({Count(s.Payable.Count)})";
+            w.Cell(row, 4).FormulaA1 = Sum("Approved", "Cleared");
+            w.Cell(row + 1, 3).Value = $"Pending approval ({Count(s.Pending)})";
+            w.Cell(row + 1, 4).FormulaA1 = Sum("Pending");
+            w.Cell(row + 2, 3).Value = $"Rejected ({Count(s.Rejected)})";
+            w.Cell(row + 2, 4).FormulaA1 = Sum("Rejected");
+            w.Range(row + 1, 1, row + 2, headers.Length).Style.Font.SetFontColor(muted);
+        }
         w.Range(row, 1, row, headers.Length).Style.Font.SetBold().Border.SetTopBorder(XLBorderStyleValues.Thin).Border.SetTopBorderColor(ink);
-        w.Range(head + 1, 4, row, 4).Style.NumberFormat.Format = "#,##0.00";
-        w.Range(head, 5, row, 6).Style.Alignment.SetHorizontal(XLAlignmentHorizontalValues.Center);
+        var foot = all ? row + 2 : row;
+        w.Range(head + 1, 4, foot, 4).Style.NumberFormat.Format = "#,##0.00";
+        w.Range(head, cReceipt, foot, cNo).Style.Alignment.SetHorizontal(XLAlignmentHorizontalValues.Center);
         w.Range(head, 4, head, 4).Style.Alignment.SetHorizontal(XLAlignmentHorizontalValues.Right);
-        w.Range(head + 1, 1, row, headers.Length).Style.Alignment.SetVertical(XLAlignmentVerticalValues.Top);
-        w.Range(head + 1, 2, row, 2).Style.Alignment.SetWrapText();
+        w.Range(head + 1, 1, foot, headers.Length).Style.Alignment.SetVertical(XLAlignmentVerticalValues.Top);
+        w.Range(head + 1, 2, foot, 2).Style.Alignment.SetWrapText();
+        if (all) w.Range(head + 1, 6, foot, 6).Style.Alignment.SetWrapText();
 
-        if (s.Pending > 0)
+        if (s.Pending > 0 && !all)
         {
             w.Cell(row + 2, 1).Value = $"Not included: {(s.Pending == 1 ? "1 claim" : $"{s.Pending} claims")} still awaiting approval ({AccountsSummary.Money(s.PendingAmount, s.Currency)}).";
             w.Cell(row + 2, 1).Style.Font.SetFontColor(XLColor.FromHtml("#8A5A06"));
@@ -117,8 +147,13 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         w.Column(2).Width = 46;
         w.Column(3).Width = 24;
         w.Column(4).Width = 16;
-        w.Column(5).Width = 15;
-        w.Column(6).Width = 11;
+        if (all)
+        {
+            w.Column(5).Width = 12;
+            w.Column(6).Width = 38;
+        }
+        w.Column(cReceipt).Width = 15;
+        w.Column(cNo).Width = 11;
         w.Row(head).Height = 32;
         w.SheetView.FreezeRows(head);
         w.PageSetup.PageOrientation = XLPageOrientation.Portrait;
@@ -261,7 +296,9 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         var y = Margin + 10;
         g.DrawString("SnapClaim", type.Brand, ink, new XPoint(Margin, y));
         y += 40;
-        g.DrawString("Expense claims for payment", type.Title, ink, new XPoint(Margin, y));
+        var all = s.Everything;
+        static string Count(int n) => n == 1 ? "1 claim" : $"{n} claims";
+        g.DrawString(all ? "Expense claims" : "Expense claims for payment", type.Title, ink, new XPoint(Margin, y));
         y += 20;
         g.DrawString($"{s.Employee.FullName}, {month}", type.Sub, muted, new XPoint(Margin, y));
         y += 26;
@@ -269,10 +306,12 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         var facts = new List<(string, string)> { ("Employee", s.Employee.FullName) };
         if (!string.IsNullOrWhiteSpace(s.Employee.EmployeeCode)) facts.Add(("Employee code", s.Employee.EmployeeCode!));
         if (!string.IsNullOrWhiteSpace(s.Employee.Department)) facts.Add(("Department", s.Employee.Department!));
-        if (!string.IsNullOrWhiteSpace(s.Employee.ManagerName)) facts.Add(("Approver", s.Employee.ManagerName!));
+        if (!string.IsNullOrWhiteSpace(s.Employee.Approvers)) facts.Add(("Approvers", s.Employee.Approvers!));
         facts.Add(("Month", month));
-        facts.Add(("Approved claims", s.Lines.Count.ToString(CultureInfo.InvariantCulture)));
+        facts.Add(("Approved claims", s.Payable.Count.ToString(CultureInfo.InvariantCulture)));
         facts.Add(("Total payable", AccountsSummary.Money(s.Total, s.Currency)));
+        if (all && s.Pending > 0) facts.Add(("Pending approval", $"{Count(s.Pending)}, {AccountsSummary.Money(s.PendingAmount, s.Currency)}"));
+        if (all && s.Rejected > 0) facts.Add(("Rejected", $"{Count(s.Rejected)}, {AccountsSummary.Money(s.RejectedAmount, s.Currency)}"));
         facts.Add(("Prepared by", $"{preparedBy}, {AccountsSummary.LocalNow(s.Timezone).ToString("d MMM yyyy, h:mm tt", CultureInfo.InvariantCulture)}"));
         foreach (var (label, value) in facts)
         {
@@ -282,9 +321,11 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         }
         y += 14;
 
-        // Columns: date, number, expense, type, receipt, amount.
-        const double xDate = Margin + 8, xNo = Margin + 78, xWhat = Margin + 118, xType = Margin + 300, xReceipt = Margin + 400, right = PageW - Margin - 8;
-        const double wWhat = 172, wType = 92;
+        // Columns: date, number, expense, type, (status, in an export,) receipt, amount.
+        const double xDate = Margin + 8, xStatus = Margin + 338, right = PageW - Margin - 8;
+        double xNo = Margin + (all ? 70 : 78), xWhat = Margin + (all ? 104 : 118), xType = Margin + (all ? 246 : 300), xReceipt = Margin + (all ? 398 : 400);
+        double wWhat = all ? 134 : 172, wType = all ? 86 : 92;
+        var amber = new XSolidBrush(Amber);
         void Head()
         {
             g.DrawRectangle(new XSolidBrush(Wash), Margin, y, PageW - 2 * Margin, 20);
@@ -293,6 +334,7 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
             g.DrawString("No.", type.LabelStrong, muted, new XPoint(xNo, b));
             g.DrawString("Expense", type.LabelStrong, muted, new XPoint(xWhat, b));
             g.DrawString("Type", type.LabelStrong, muted, new XPoint(xType, b));
+            if (all) g.DrawString("Status", type.LabelStrong, muted, new XPoint(xStatus, b));
             g.DrawString("Receipt", type.LabelStrong, muted, new XPoint(xReceipt, b));
             g.DrawString("Amount", type.LabelStrong, muted, new XRect(right - 90, y, 90, 20), XStringFormats.CenterRight);
             y += 20;
@@ -310,27 +352,41 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         foreach (var l in s.Lines)
         {
             var what = Wrap(g, l.Title, type.Body, wWhat, 2);
-            var under = string.IsNullOrWhiteSpace(l.Vendor) ? null : Fit(g, l.Vendor!, type.Label, wWhat);
+            // Under the title: the vendor, and for a claim that is not payable, who it is with or why it was sent back.
+            var under = new[] { l.Vendor, all && !l.IsPayable ? l.Detail : null }.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => Fit(g, x!, type.Label, wWhat)).ToList();
             var kind = Wrap(g, l.Category, type.Body, wType, 2);
-            var h = Math.Max(what.Count * 12 + (under is null ? 0 : 11), kind.Count * 12) + 12;
+            var h = Math.Max(what.Count * 12 + under.Count * 11, kind.Count * 12) + 12;
             if (y + h > bottom) Break();
             var b = y + 15;
             g.DrawString(AccountsSummary.Day(l.SpentOn), type.Body, muted, new XPoint(xDate, b));
             g.DrawString($"#{l.ClaimNo}", type.Body, muted, new XPoint(xNo, b));
             for (var i = 0; i < what.Count; i++) g.DrawString(what[i], type.Body, ink, new XPoint(xWhat, b + i * 12));
-            if (under is not null) g.DrawString(under, type.Label, muted, new XPoint(xWhat, b + what.Count * 12 - 1));
+            for (var i = 0; i < under.Count; i++) g.DrawString(under[i], type.Label, muted, new XPoint(xWhat, b + what.Count * 12 - 1 + i * 11));
             for (var i = 0; i < kind.Count; i++) g.DrawString(kind[i], type.Body, ink, new XPoint(xType, b + i * 12));
+            if (all) g.DrawString(l.Word, type.Body, l.IsPayable ? ink : l.Status == "rejected" ? muted : amber, new XPoint(xStatus, b));
             g.DrawString(l.ReceiptCount > 0 ? "Y" : "N", l.ReceiptCount > 0 ? type.Body : type.BodyStrong, l.ReceiptCount > 0 ? ink : new XSolidBrush(Amber), new XPoint(xReceipt + 10, b));
-            g.DrawString(AccountsSummary.Money(l.Amount, s.Currency), type.Body, ink, new XRect(right - 110, y, 110, 22), XStringFormats.CenterRight);
+            g.DrawString(AccountsSummary.Money(l.Amount, s.Currency), type.Body, l.IsPayable ? ink : muted, new XRect(right - 110, y, 110, 22), XStringFormats.CenterRight);
             y += h;
             g.DrawLine(new XPen(Rule, 0.5), Margin, y, PageW - Margin, y);
         }
-        if (y + 60 > bottom) Break();
+        if (y + (all ? 100 : 60) > bottom) Break();
         g.DrawLine(new XPen(Ink, 0.8), Margin, y, PageW - Margin, y);
-        g.DrawString(s.Lines.Count == 1 ? "Total payable, 1 claim" : $"Total payable, {s.Lines.Count} claims", type.BodyStrong, ink, new XPoint(xDate, y + 18));
+        g.DrawString($"Total payable, {Count(s.Payable.Count)}{(all ? " approved" : "")}", type.BodyStrong, ink, new XPoint(xDate, y + 18));
         g.DrawString(AccountsSummary.Money(s.Total, s.Currency), type.Amount, ink, new XRect(right - 200, y, 200, 28), XStringFormats.CenterRight);
-        y += 42;
-        if (s.Pending > 0)
+        y += all ? 34 : 42;
+        if (all)
+        {
+            // What is listed above but not owed yet, or not owed at all.
+            foreach (var (label, count, amount) in new[] { ("Pending approval", s.Pending, s.PendingAmount), ("Rejected", s.Rejected, s.RejectedAmount) })
+            {
+                if (count == 0) continue;
+                g.DrawString($"{label}, {Count(count)}", type.Body, muted, new XPoint(xDate, y));
+                g.DrawString(AccountsSummary.Money(amount, s.Currency), type.Body, muted, new XRect(right - 200, y - 10, 200, 14), XStringFormats.CenterRight);
+                y += 15;
+            }
+            y += 8;
+        }
+        if (s.Pending > 0 && !all)
         {
             g.DrawString($"Not included: {(s.Pending == 1 ? "1 claim" : $"{s.Pending} claims")} still awaiting approval ({AccountsSummary.Money(s.PendingAmount, s.Currency)}).", type.Body, new XSolidBrush(Amber), new XPoint(Margin, y));
             y += 15;
@@ -369,9 +425,14 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
             ("Vendor", string.IsNullOrWhiteSpace(l.Vendor) ? "Not given" : l.Vendor!),
             ("Employee", string.IsNullOrWhiteSpace(s.Employee.EmployeeCode) ? s.Employee.FullName : $"{s.Employee.FullName} ({s.Employee.EmployeeCode})"),
             ("Amount", l.TaxAmount > 0 ? $"{amount}, of which tax {AccountsSummary.Money(l.TaxAmount, s.Currency)}" : amount),
-            ("Approved", (string.IsNullOrWhiteSpace(l.ApprovedBy) ? "" : $"by {l.ApprovedBy}")
-                + (l.DecidedAt is { } at ? $"{(string.IsNullOrWhiteSpace(l.ApprovedBy) ? "" : ", ")}{AccountsSummary.Local(at, s.Timezone).ToString("d MMM yyyy", CultureInfo.InvariantCulture)}" : "")),
         };
+        var on = l.DecidedAt is { } at ? AccountsSummary.Local(at, s.Timezone).ToString("d MMM yyyy", CultureInfo.InvariantCulture) : null;
+        if (l.IsPayable)
+            facts.Add(("Approved", string.Join(", ", new[] { string.IsNullOrWhiteSpace(l.ApprovedBy) ? null : $"by {l.ApprovedBy}", on }.Where(x => x is not null))));
+        else if (l.Status == "rejected")
+            facts.Add(("Rejected", string.Join(", ", new[] { string.IsNullOrWhiteSpace(l.DecidedByName) ? null : $"by {l.DecidedByName}", on }.Where(x => x is not null))));
+        else
+            facts.Add(("Pending", l.Detail));
         // Two columns of label and value.
         var colW = width / 2;
         for (var i = 0; i < facts.Count; i++)
@@ -382,6 +443,16 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
             if (i % 2 == 1) y += 15;
         }
         if (facts.Count % 2 == 1) y += 15;
+        if (l.Status == "rejected" && !string.IsNullOrWhiteSpace(l.DecisionNote))
+        {
+            g.DrawString("Reason", type.Label, muted, new XPoint(Margin, y));
+            foreach (var part in Wrap(g, Regex.Replace(l.DecisionNote!.Trim(), @"\s+", " "), type.Body, width - 52, 2))
+            {
+                g.DrawString(part, type.Body, ink, new XPoint(Margin + 52, y));
+                y += 12.5;
+            }
+            y += 2.5;
+        }
         if (!string.IsNullOrWhiteSpace(l.Notes))
         {
             g.DrawString("Notes", type.Label, muted, new XPoint(Margin, y));

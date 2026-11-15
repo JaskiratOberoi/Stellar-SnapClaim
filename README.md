@@ -4,8 +4,8 @@
 
 - **Snap & Extract** – photograph a receipt; Claude reads vendor, date, total, tax, line items and suggests a category. Runs on the server with the company key, so employees never need one. Without a key the form is simply filled by hand.
 - **Auto-Verification** – every claim is checked live against the company spending policy (per-claim and per-month caps, receipt-required threshold, submission window, duplicates). Blocking flags stop submission; warnings travel with the claim so the manager sees why.
-- **One-Tap Manager Approval** – managers see their team's queue on phone or web and approve or reject in batches.
-- **Month-end review** – directors get the month's roll-up by employee and category, a flagged-claims list, an Excel workbook with a sign-off column, and a Close month action that clears approved claims.
+- **Approval in levels** – each person has their approvers in order (set under People). A claim goes to level 1, then level 2, and so on, and is approved once the last one approves; a rejection at any level sends it back. Approvers see the claims waiting at their level on phone or web and approve or reject in batches.
+- **Month-end review** – admins get the month's roll-up by employee and category, a flagged-claims list, an export of any one person's claims (Excel and a PDF with receipts), Send to accounts, and a Close month action that clears approved claims.
 
 Direct payout / payroll sync is deliberately **not** built yet.
 
@@ -27,16 +27,18 @@ deploy/  docker-compose (db + api + static web), .env.example, Caddyfile.example
 | Role | Can |
 | --- | --- |
 | employee | file claims, withdraw one before it is decided; no edits after submission |
-| approver | + approve, reject and edit submitted claims of their direct reports |
-| admin | + see every claim in the company, month-end review, Excel, close month, audit trail |
-| super_admin | + decide on anyone's claim, people and reporting lines (onboard/offboard), categories, policy |
+| approver | + approve, reject and edit submitted claims waiting at their level |
+| admin | + see every claim in the company, month-end review, per-person export, close month, audit trail |
+| super_admin | + step in at any approval level, people and their approvers (onboard/offboard), categories, policy |
+
+**Approval levels.** `approver_step` holds each person's approvers in order (up to five; `app_user.manager_id` stays as a copy of the first). On submit a claim takes its own copy of that order in `claim_approval`; the level it waits at is its lowest pending row. An approval moves it on, or approves it when that was the last level; if the approver's own level comes next, the one approval covers both. The super admin may decide at someone else's level, and the level records both names. A claim with no approvers waits for a super admin, and is refused at submit if there is no other one. Changing a person's approvers moves their waiting claims onto the new order: levels already approved stand, the rest are whoever in the new order has not approved yet, and a claim left needing nobody is approved. Deactivating an approver, or making them an employee, takes them out of everyone's order the same way. The logic is in `api/src/SnapClaim.Api/Services/Approvals.cs`.
 
 ## Run locally (no .NET SDK needed, Docker only)
 
 ```bash
 api/dev.sh up        # postgres + sdk containers
 api/dev.sh restart   # build + start the API on http://localhost:8097 (seeds a dev company)
-api/dev.sh smoke     # end-to-end check: employee → manager → director
+api/dev.sh smoke     # end-to-end check: employee → manager (level 1) → director (level 2)
 ```
 
 Dev sign-ins (seeded when `SNAPCLAIM_SEED_DEV=true`): `admin@snapclaim.local / ChangeMe123!` (super admin), `director@snapclaim.local / Director123!` (admin), `manager@snapclaim.local / Manager123!` (approver), `ravi@snapclaim.local` and `anita@snapclaim.local / Employee123!`.
@@ -70,6 +72,8 @@ Production on this server: **https://expense.genomicslab.in** — compose projec
 
 **Send to accounts.** On Month-end review each person's row has a "Send to accounts" button (admins and super admins). It opens a review sheet with that person's approved and cleared claims for the month as a table; sending mails the same table to `SNAPCLAIM_ACCOUNTS_EMAIL` through the SMTP settings above, with Reply-To set to whoever sent it. Two files go with it, and both can be downloaded from the sheet first: an Excel summary (date, expense, type, amount, receipt attached Y/N) and a PDF with a cover table and then one page per receipt, the claim's details on top and the receipt below (`AccountsFiles.cs`; PDFsharp 6.2.x, the last MIT release, with SkiaSharp turning photos upright and shrinking them so the mail stays small; fonts are embedded from `api/src/SnapClaim.Api/Fonts`). Claims still awaiting approval are left out and the mail says so. Each send is recorded (`accounts_dispatch`, and the audit trail), so the row shows when it was sent and whether the approved total changed afterwards. If the claims move between the review and the send, nothing is mailed and the sheet reloads.
 
+**Export.** Each row also has an "Export" button: one person's month and nobody else's. It lists every claim that person submitted, each marked approved, pending or rejected with who stands behind that, and downloads the same list as an Excel sheet and as a PDF with a page per receipt. Only approved claims count toward the payable total. There is no whole-company workbook. The two files come from the same builders as the ones mailed to accounts (`AccountsSummary.Load(..., everything: true)`).
+
 **Updates and the changelog.** The web build registers a service worker stamped at image build time. After a redeploy, open copies of the app show an update dialog listing what changed, read from `app/public/changelog.json`. Add an entry at the top of that file with every deploy people will notice; a deploy without one shows "Fixes and small improvements".
 
 ## API sketch
@@ -81,6 +85,7 @@ All under `/api/v1`, JSON snake_case, bearer JWT (access 30 min, refresh rotated
 - `receipts` (multipart `file`) · `receipts/base64` · `receipts/{id}` · `receipts/{id}/image` · `receipts/{id}/extract`
 - `claims?scope=mine|team|all&status=&period=` · `claims/{id}` · `claims/{id}/submit|withdraw`
 - `approvals` · `approvals/decide`
-- `months` · `months/{period}` · `months/{period}/export.xlsx` · `months/{period}/close`
+- `months` · `months/{period}` · `months/{period}/close`
+- `months/{period}/export/{employee}` (one person's submitted claims, each with its status) · `…/summary.xlsx` · `…/receipts.pdf`
 - `months/{period}/accounts/{employee}` (GET preview, POST send) · `…/summary.xlsx` · `…/receipts.pdf`
 - `users` · `admin/users` · `admin/categories` · `admin/policy`

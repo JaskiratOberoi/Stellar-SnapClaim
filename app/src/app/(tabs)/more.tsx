@@ -20,7 +20,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { Presence } from '@/motion/presence';
 import { Tap } from '@/motion/tap';
 import { API_URL, api, describeError } from '@/services/api';
-import { formatNumber } from '@/services/format';
+import { approversPhrase, formatNumber } from '@/services/format';
 import type { User } from '@/services/types';
 
 const ROLE_LABEL = { super_admin: 'Super admin', admin: 'Admin', approver: 'Approver', employee: 'Employee' } as const;
@@ -61,7 +61,7 @@ export default function SettingsScreen() {
     await guide.reset();
     router.navigate('/');
     const firstName = user.full_name.split(' ')[0] ?? '';
-    setTimeout(() => guide.start(homeTour({ firstName, managerName: user.manager_name ?? null, hasCap: companyRule?.max_per_month != null, approves: can('claims.approve'), reviews: can('months.review'), extraction: extractionEnabled })), 400);
+    setTimeout(() => guide.start(homeTour({ firstName, approvers: approversPhrase(user), hasCap: companyRule?.max_per_month != null, approves: can('claims.approve'), reviews: can('months.review'), extraction: extractionEnabled })), 400);
   };
 
   return (
@@ -74,14 +74,14 @@ export default function SettingsScreen() {
             {user.employee_code ? <Fact label="Employee code" value={user.employee_code} /> : null}
             {user.department ? <Fact label="Department" value={user.department} /> : null}
             <Fact label="Email" value={user.email} />
-            <Fact label="Approver" value={user.manager_name ?? 'Nobody yet'} />
+            <Fact label="Approvers" value={approversPhrase(user) ?? 'Nobody yet'} />
             <Fact label="Company" value={company ? `${company.name} · ${company.currency}` : ''} />
           </View>
         </SettingsSection>
 
         {can('users') || can('policy') || can('audit') ? (
           <SettingsSection title="Administration" description="People, the spending policy, and the record of everything anyone did.">
-            {can('users') ? <LinkCard icon={{ ios: 'person.2.fill', android: 'group', web: 'group' }} title="People & reporting lines" subtitle={waiting ? `${waiting} ${waiting === 1 ? 'person' : 'people'} asked for a new password` : can('users.admins') ? 'Onboard and offboard, set approvers and roles' : 'Onboard employees and approvers, set who approves'} onPress={() => router.push('/admin/users')} /> : null}
+            {can('users') ? <LinkCard icon={{ ios: 'person.2.fill', android: 'group', web: 'group' }} title="People & approvers" subtitle={waiting ? `${waiting} ${waiting === 1 ? 'person' : 'people'} asked for a new password` : can('users.admins') ? 'Onboard and offboard, set roles and who approves, in order' : 'Onboard employees and approvers, set who approves, in order'} onPress={() => router.push('/admin/users')} /> : null}
             {can('policy') ? <LinkCard icon={{ ios: 'shield.lefthalf.filled', android: 'policy', web: 'policy' }} title="Spending policy" subtitle="Caps, receipt thresholds, submission window" onPress={() => router.push('/admin/policy')} /> : null}
             {can('audit') ? <LinkCard icon={{ ios: 'list.bullet.rectangle', android: 'history', web: 'history' }} title="Audit trail" subtitle="Every sign-in, claim, decision and change, newest first" onPress={() => router.push('/admin/audit')} /> : null}
           </SettingsSection>

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Dapper;
 using Microsoft.Extensions.Caching.Memory;
 using Npgsql;
@@ -27,6 +28,8 @@ public static class AuthEndpoints
         public string Role { get; set; } = "";
         public Guid? ManagerId { get; set; }
         public string? ManagerName { get; set; }
+        /// <summary>Who approves this person's claims, in order, as a JSON array of {id, full_name}. The first is also the manager.</summary>
+        public string Approvers { get; set; } = "[]";
         public bool IsActive { get; set; }
         public int SessionVersion { get; set; }
         public string PasswordHash { get; set; } = "";
@@ -40,6 +43,8 @@ public static class AuthEndpoints
     public const string UserSql = """
         SELECT u.id, u.company_id, u.email::text AS email, u.full_name, u.employee_code, u.department, u.role::text AS role,
                u.manager_id, m.full_name AS manager_name, u.is_active, u.session_version, u.password_hash,
+               (SELECT coalesce(json_agg(json_build_object('id', s.approver_id, 'full_name', a.full_name) ORDER BY s.level), '[]'::json)::text
+                  FROM approver_step s JOIN app_user a ON a.id = s.approver_id WHERE s.employee_id = u.id) AS approvers,
                c.name AS company_name, c.currency, c.timezone
         FROM app_user u
         JOIN company c ON c.id = u.company_id
@@ -255,6 +260,7 @@ public static class AuthEndpoints
     {
         id = u.Id, email = u.Email, full_name = u.FullName, employee_code = u.EmployeeCode, department = u.Department,
         role = u.Role, manager_id = u.ManagerId, manager_name = u.ManagerName, is_active = u.IsActive,
+        approvers = JsonDocument.Parse(u.Approvers).RootElement.Clone(),
         reset_requested_at = u.ResetRequestedAt,
         capabilities = Roles.Capabilities(u.Role),
     };

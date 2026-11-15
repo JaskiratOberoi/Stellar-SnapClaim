@@ -15,7 +15,7 @@ public sealed class Current
     public bool IsReviewer => Role is Roles.SuperAdmin or Roles.Admin;
     public bool IsApprover => Role is Roles.SuperAdmin or Roles.Admin or Roles.Approver;
     public bool SeesAllClaims => IsReviewer;
-    /// <summary>Only the super admin decides on any claim; admins and approvers decide on their direct reports'.</summary>
+    /// <summary>Only the super admin may step in at a level that is someone else's; everyone else decides when a claim reaches their own level.</summary>
     public bool DecidesAll => IsSuperAdmin;
 
     private Current(ClaimsPrincipal p)
@@ -28,8 +28,8 @@ public sealed class Current
 
     public static Current From(ClaimsPrincipal p) => new(p);
 
-    /// <summary>May this caller approve, reject or edit a submitted claim of the given employee?</summary>
-    public bool MayDecide(Guid employeeId, Guid? managerId) => employeeId != UserId && (DecidesAll || (IsApprover && managerId == UserId));
+    /// <summary>May this caller approve, reject or edit a submitted claim of the given employee, which is waiting on the given approver (nobody, if it has no levels)?</summary>
+    public bool MayDecide(Guid employeeId, Guid? waitingOn) => employeeId != UserId && (DecidesAll || (IsApprover && waitingOn == UserId));
 
     /// <summary>Roles this caller may hand out or alter: the super admin any; an admin only employee and approver.</summary>
     public bool MayAssign(string role) => IsSuperAdmin || (IsReviewer && role is Roles.Employee or Roles.Approver);

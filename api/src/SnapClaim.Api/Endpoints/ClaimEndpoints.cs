@@ -23,7 +23,6 @@ public static class ClaimEndpoints
         public string EmployeeName { get; set; } = "";
         public string? EmployeeCode { get; set; }
         public string? Department { get; set; }
-        public Guid? ManagerId { get; set; }
         public string Title { get; set; } = "";
         public Guid? CategoryId { get; set; }
         public string? CategoryCode { get; set; }
@@ -44,6 +43,12 @@ public static class ClaimEndpoints
         public string? DecisionNote { get; set; }
         public DateTime? ClearedAt { get; set; }
         public int ReceiptCount { get; set; }
+        /// <summary>How many approvers this claim passes through; 0 when it has none and waits for a super admin.</summary>
+        public int ApprovalLevels { get; set; }
+        /// <summary>The level a submitted claim is waiting at, and whose it is. Null once decided, or when there are no levels.</summary>
+        public int? WaitingLevel { get; set; }
+        public Guid? WaitingOn { get; set; }
+        public string? WaitingOnName { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime UpdatedAt { get; set; }
     }
@@ -67,16 +72,26 @@ public static class ClaimEndpoints
     }
 
     public const string ClaimSql = """
-        SELECT c.id, c.claim_no, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department, e.manager_id,
+        SELECT c.id, c.claim_no, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department,
                c.title, c.category_id, k.code AS category_code, k.name AS category_name, c.vendor, c.spent_on, c.period,
                c.currency, c.amount, c.tax_amount, c.notes, c.status::text AS status, c.policy_flags::text AS policy_flags,
                c.submitted_at, c.decided_by, d.full_name AS decided_by_name, c.decided_at, c.decision_note, c.cleared_at,
-               (SELECT count(*) FROM receipt r WHERE r.claim_id = c.id)::int AS receipt_count, c.created_at, c.updated_at
+               (SELECT count(*) FROM receipt r WHERE r.claim_id = c.id)::int AS receipt_count,
+               (SELECT count(*) FROM claim_approval s WHERE s.claim_id = c.id)::int AS approval_levels,
+               w.level AS waiting_level, w.approver_id AS waiting_on, w.approver_name AS waiting_on_name, c.created_at, c.updated_at
         FROM claim c
         JOIN app_user e ON e.id = c.employee_id
         LEFT JOIN category k ON k.id = c.category_id
         LEFT JOIN app_user d ON d.id = c.decided_by
+        LEFT JOIN LATERAL (
+            SELECT s.level, s.approver_id, a.full_name AS approver_name
+            FROM claim_approval s JOIN app_user a ON a.id = s.approver_id
+            WHERE s.claim_id = c.id AND s.status = 'pending' AND c.status = 'submitted'
+            ORDER BY s.level LIMIT 1) w ON true
         """;
+
+    /// <summary>Claims in which the caller is one of the approvers, at any level.</summary>
+    public const string ApproverOf = "EXISTS (SELECT 1 FROM claim_approval s WHERE s.claim_id = c.id AND s.approver_id = @userId)";
 
     public static object Shape(ClaimRow c) => new
     {
@@ -88,14 +103,16 @@ public static class ClaimEndpoints
         notes = c.Notes, status = c.Status,
         policy_flags = JsonDocument.Parse(c.PolicyFlags).RootElement.Clone(),
         submitted_at = c.SubmittedAt, decided_by_name = c.DecidedByName, decided_at = c.DecidedAt, decision_note = c.DecisionNote,
-        cleared_at = c.ClearedAt, receipt_count = c.ReceiptCount, created_at = c.CreatedAt, updated_at = c.UpdatedAt,
+        cleared_at = c.ClearedAt, receipt_count = c.ReceiptCount,
+        approval_levels = c.ApprovalLevels, waiting_level = c.WaitingLevel, waiting_on_id = c.WaitingOn, waiting_on_name = c.WaitingOnName,
+        created_at = c.CreatedAt, updated_at = c.UpdatedAt,
     };
 
     public static void Map(RouteGroupBuilder api)
     {
         var g = api.MapGroup("/claims");
 
-        // scope=mine (default) | team (my reports) | all (director/admin). Filters: status, period, employee_id, q.
+        // scope=mine (default) | team (claims I am an approver of) | all (admins). Filters: status, period, employee_id, q.
         g.MapGet("/", async (HttpContext http, Db db, string? scope, string? status, string? period, Guid? employeeId, string? q, int? limit, int? offset) =>
         {
             var me = Current.From(http.User);
@@ -104,7 +121,7 @@ public static class ClaimEndpoints
             switch (scope)
             {
                 case "mine": where.Add("c.employee_id = @userId"); break;
-                case "team": me.RequireApprover(); if (!me.DecidesAll) where.Add("e.manager_id = @userId"); where.Add("c.status <> 'draft'"); break;
+                case "team": me.RequireApprover(); if (!me.DecidesAll) where.Add(ApproverOf); where.Add("c.status <> 'draft'"); break;
                 case "all": me.RequireReviewer(); where.Add("c.status <> 'draft'"); break;
                 default: throw ApiException.Validation("scope must be mine, team or all");
             }
@@ -165,11 +182,11 @@ public static class ClaimEndpoints
             var claim = await Load(conn, me, id, tx);
             var own = claim.EmployeeId == me.UserId;
             var ownEditable = own && (claim.Status is "draft" or "rejected");
-            var approverEditable = claim.Status == "submitted" && me.MayDecide(claim.EmployeeId, claim.ManagerId);
+            var approverEditable = claim.Status == "submitted" && me.MayDecide(claim.EmployeeId, claim.WaitingOn);
             if (!ownEditable && !approverEditable)
                 throw own
                     ? ApiException.Conflict("not_editable", $"A {claim.Status} claim cannot be edited after submission; withdraw it first")
-                    : ApiException.Forbidden("Only the claimant, their approver or the super admin can edit this claim");
+                    : ApiException.Forbidden("Only the claimant, the approver it is waiting on or the super admin can edit this claim");
             if (approverEditable && input.Submit) throw ApiException.Validation("An approver edits a submitted claim in place; it stays submitted");
             await conn.ExecuteAsync("""
                 UPDATE claim SET title = @title, category_id = @categoryId, vendor = @vendor, spent_on = @spentOn, currency = coalesce(@currency, currency),
@@ -199,13 +216,14 @@ public static class ClaimEndpoints
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
         }).RequireAuthorization(Policies.User);
 
-        // Pull a submitted claim back to draft before anyone decides on it.
+        // Pull a submitted claim back to draft before it is finally decided; approvals already given at earlier levels are dropped.
         g.MapPost("/{id:guid}/withdraw", async (Guid id, HttpContext http, Db db) =>
         {
             var me = Current.From(http.User);
             await using var conn = await db.Open();
             var n = await conn.ExecuteAsync("UPDATE claim SET status = 'draft', submitted_at = NULL, updated_at = now() WHERE id = @id AND employee_id = @userId AND status = 'submitted'", new { id, userId = me.UserId });
             if (n == 0) throw ApiException.Conflict("not_withdrawable", "Only your own submitted claims can be withdrawn");
+            await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id });
             await Event(conn, null, id, me.UserId, "withdrawn", null);
             await Audit.Log(conn, null, http, me, "claim.withdraw", "claim", id, "Withdrew a submitted claim back to draft");
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
@@ -259,8 +277,17 @@ public static class ClaimEndpoints
         if (blocking.Count > 0) throw new ApiException(422, "policy_blocked", blocking[0].Message, new { flags });
         await conn.ExecuteAsync("UPDATE claim SET status = 'submitted', submitted_at = now(), policy_flags = @flags::jsonb, decided_by = NULL, decided_at = NULL, decision_note = NULL, updated_at = now() WHERE id = @id",
             new { id, flags = JsonSerializer.Serialize(flags, JsonOpts) }, tx);
-        await Event(conn, tx, id, me.UserId, "submitted", flags.Count == 0 ? null : $"{flags.Count} policy flag(s)");
-        await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}", new { flags = flags.Count });
+        // The claim takes its own copy of the person's approvers, in order. With none, it waits for a super admin, if there is another one.
+        var levels = await Approvals.Start(conn, tx, id, claim.EmployeeId);
+        if (levels == 0 && !await conn.ExecuteScalarAsync<bool>(
+                "SELECT EXISTS(SELECT 1 FROM app_user WHERE company_id = @companyId AND role = 'super_admin' AND is_active AND id <> @employeeId)", new { companyId = me.CompanyId, employeeId = claim.EmployeeId }, tx))
+            throw ApiException.Conflict("no_approver", "Nobody is set to approve your claims yet. Approvers are named under People; ask an administrator if you cannot change yours.");
+        var first = levels == 0 ? null : await conn.ExecuteScalarAsync<string?>(
+            "SELECT a.full_name FROM claim_approval s JOIN app_user a ON a.id = s.approver_id WHERE s.claim_id = @id AND s.level = 1", new { id }, tx);
+        var notes = new[] { first is null ? null : levels == 1 ? $"Goes to {first}." : $"Goes to {first} first; {levels} approvals in all.", flags.Count == 0 ? null : $"{flags.Count} policy flag(s)." };
+        var said = string.Join(" ", notes.Where(n => n is not null));
+        await Event(conn, tx, id, me.UserId, "submitted", said.Length == 0 ? null : said);
+        await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}", new { flags = flags.Count, levels });
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
@@ -268,13 +295,14 @@ public static class ClaimEndpoints
     public static Task Event(NpgsqlConnection conn, NpgsqlTransaction? tx, Guid claimId, Guid actorId, string action, string? note)
         => conn.ExecuteAsync("INSERT INTO claim_event(claim_id, actor_id, action, note) VALUES (@claimId, @actorId, @action, @note)", new { claimId, actorId, action, note }, tx);
 
-    /// <summary>Loads a claim the caller may see: their own, their reports' (manager), or any (director/admin).</summary>
+    /// <summary>Loads a claim the caller may see: their own, one they are an approver of (at any level), or any (admins).</summary>
     public static async Task<ClaimRow> Load(NpgsqlConnection conn, Current me, Guid id, NpgsqlTransaction? tx = null)
     {
         var claim = await conn.QuerySingleOrDefaultAsync<ClaimRow>(ClaimSql + " WHERE c.id = @id AND c.company_id = @companyId", new { id, companyId = me.CompanyId }, tx)
             ?? throw ApiException.NotFound("Claim");
         if (claim.EmployeeId == me.UserId || me.SeesAllClaims) return claim;
-        if (me.IsApprover && claim.ManagerId == me.UserId && claim.Status != "draft") return claim;
+        if (me.IsApprover && claim.Status != "draft"
+            && await conn.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM claim_approval s WHERE s.claim_id = @id AND s.approver_id = @userId)", new { id, userId = me.UserId }, tx)) return claim;
         throw ApiException.Forbidden();
     }
 
@@ -282,15 +310,22 @@ public static class ClaimEndpoints
     {
         var own = claim.EmployeeId == me.UserId;
         var ownEditable = own && (claim.Status is "draft" or "rejected");
-        var decides = claim.Status == "submitted" && me.MayDecide(claim.EmployeeId, claim.ManagerId);
+        var decides = claim.Status == "submitted" && me.MayDecide(claim.EmployeeId, claim.WaitingOn);
         var lines = await conn.QueryAsync<LineRow>("SELECT id, description, quantity, unit_price, amount FROM claim_line WHERE claim_id = @id ORDER BY sort_order", new { id = claim.Id });
         var receipts = await conn.QueryAsync<ReceiptEndpoints.ReceiptRow>(ReceiptEndpoints.ReceiptSql + " WHERE claim_id = @id ORDER BY created_at", new { id = claim.Id });
-        var events = await conn.QueryAsync<EventRow>("SELECT ev.id, ev.action, ev.note, a.full_name AS actor_name, ev.created_at FROM claim_event ev LEFT JOIN app_user a ON a.id = ev.actor_id WHERE ev.claim_id = @id ORDER BY ev.created_at", new { id = claim.Id });
+        var approvals = await Approvals.Steps(conn, claim.Id);
+        var events = await conn.QueryAsync<EventRow>("SELECT ev.id, ev.action, ev.note, a.full_name AS actor_name, ev.created_at FROM claim_event ev LEFT JOIN app_user a ON a.id = ev.actor_id WHERE ev.claim_id = @id ORDER BY ev.created_at, (ev.action <> 'created')", new { id = claim.Id });
         return new
         {
             claim = Shape(claim),
             lines,
             receipts = receipts.Select(ReceiptEndpoints.Shape),
+            // Each level in order: whose it is and what they decided. On a rejected claim the levels after the rejection were never reached.
+            approvals = approvals.Select(s => new
+            {
+                level = s.Level, approver_id = s.ApproverId, approver_name = s.ApproverName, status = s.Status,
+                decided_by_name = s.DecidedBy is { } by && by != s.ApproverId ? s.DecidedByName : null, decided_at = s.DecidedAt, note = s.Note,
+            }),
             events,
             permissions = new
             {

@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "id": "2026-11-15-approval-levels",
+      "date": "2026-11-15",
+      "title": "More than one approver",
+      "items": [
+        "A person can now have several approvers, in order. Set them under People.",
+        "A claim goes to the first, then the next, and is approved once the last one approves.",
+        "Each claim shows who has approved it and who it is waiting on.",
+        "Month-end has an Export beside each person, with only that person's claims. The whole-company Excel is gone."
+      ]
+    },
+    {
       "id": "2026-11-15-accounts-files",
       "date": "2026-11-15",
       "title": "Receipts go to accounts too",

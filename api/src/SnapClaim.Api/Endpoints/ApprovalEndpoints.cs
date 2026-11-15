@@ -5,7 +5,11 @@ using SnapClaim.Api.Services;
 
 namespace SnapClaim.Api.Endpoints;
 
-/// <summary>One-tap manager approval: the queue of submitted claims and batch decisions.</summary>
+/// <summary>
+/// Approval in levels: the queue of claims waiting at the caller's level, and
+/// batch decisions. An approval moves a claim to its next level, or approves it
+/// when that was the last; a rejection at any level sends it back.
+/// </summary>
 public static class ApprovalEndpoints
 {
     public sealed record DecideRequest(List<Guid> ClaimIds, string Decision, string? Note);
@@ -14,21 +18,26 @@ public static class ApprovalEndpoints
     {
         var g = api.MapGroup("/approvals").RequireAuthorization(Policies.Approver);
 
-        // Pending queue: approvers and admins see their direct reports; the super admin sees the company.
+        // The queue: claims waiting at the caller's own level. The super admin also gets the rest of the
+        // company's waiting claims, each marked with whose level it is at, because they may step in.
         g.MapGet("/", async (HttpContext http, Db db, string? period, Guid? employeeId) =>
         {
             var me = Current.From(http.User);
             await using var conn = await db.Open();
-            var where = "WHERE c.company_id = @companyId AND c.status = 'submitted'" + (me.DecidesAll ? "" : " AND e.manager_id = @userId")
+            var where = "WHERE c.company_id = @companyId AND c.status = 'submitted' AND c.employee_id <> @userId" + (me.DecidesAll ? "" : " AND w.approver_id = @userId")
                 + (period is null ? "" : " AND c.period = @period") + (employeeId is null ? "" : " AND c.employee_id = @employeeId");
             var rows = await conn.QueryAsync<ClaimEndpoints.ClaimRow>(ClaimEndpoints.ClaimSql + " " + where + " ORDER BY c.submitted_at", new { companyId = me.CompanyId, userId = me.UserId, period, employeeId });
             var list = rows.ToList();
+            // Theirs to decide in the ordinary way: at their level, or at nobody's (a claim with no approvers waits for a super admin).
+            var mine = list.Where(c => c.WaitingOn == me.UserId || c.WaitingOn is null).ToList();
             return Results.Ok(new
             {
                 items = list.Select(ClaimEndpoints.Shape),
-                total = list.Count,
-                total_amount = list.Sum(c => c.Amount),
-                flagged = list.Count(c => c.PolicyFlags != "[]"),
+                total = mine.Count,
+                total_amount = mine.Sum(c => c.Amount),
+                flagged = mine.Count(c => c.PolicyFlags != "[]"),
+                // Waiting on another approver; only a super admin sees these here.
+                elsewhere = list.Count - mine.Count,
             });
         });
 
@@ -38,27 +47,79 @@ public static class ApprovalEndpoints
             if (req.ClaimIds is null || req.ClaimIds.Count == 0) throw ApiException.Validation("claim_ids required");
             if (req.Decision is not ("approve" or "reject")) throw ApiException.Validation("decision must be approve or reject");
             if (req.Decision == "reject" && string.IsNullOrWhiteSpace(req.Note)) throw ApiException.Validation("A note is required when rejecting");
+            var note = string.IsNullOrWhiteSpace(req.Note) ? null : req.Note.Trim();
 
             await using var conn = await db.Open();
             await using var tx = await conn.BeginTransactionAsync();
             var decided = new List<Guid>();
+            var forwarded = new List<object>();
             var skipped = new List<object>();
             foreach (var id in req.ClaimIds.Distinct())
             {
                 var claim = await conn.QuerySingleOrDefaultAsync<ClaimEndpoints.ClaimRow>(ClaimEndpoints.ClaimSql + " WHERE c.id = @id AND c.company_id = @companyId FOR UPDATE OF c", new { id, companyId = me.CompanyId }, tx);
                 if (claim is null) { skipped.Add(new { id, reason = "not_found" }); continue; }
                 if (claim.Status != "submitted") { skipped.Add(new { id, reason = $"status_{claim.Status}" }); continue; }
-                if (!me.DecidesAll && claim.ManagerId != me.UserId) { skipped.Add(new { id, reason = "not_your_report" }); continue; }
                 if (claim.EmployeeId == me.UserId) { skipped.Add(new { id, reason = "own_claim" }); continue; }
-                var status = req.Decision == "approve" ? "approved" : "rejected";
-                await conn.ExecuteAsync("UPDATE claim SET status = @status::claim_status, decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now() WHERE id = @id",
-                    new { id, status, userId = me.UserId, note = req.Note?.Trim() }, tx);
-                await ClaimEndpoints.Event(conn, tx, id, me.UserId, status, req.Note?.Trim());
-                await Audit.Log(conn, tx, http, me, $"approval.{req.Decision}", "claim", id, $"{(req.Decision == "approve" ? "Approved" : "Rejected")} claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##}", new { note = req.Note?.Trim() });
+                if (!me.MayDecide(claim.EmployeeId, claim.WaitingOn)) { skipped.Add(new { id, reason = "not_your_turn" }); continue; }
+
+                // "Level 2 of 3", and whose level it was when the super admin stood in for them.
+                var at = claim.WaitingLevel;
+                var where = at is null || claim.ApprovalLevels < 2 ? null : $"level {at} of {claim.ApprovalLevels}";
+                var standIn = at is not null && claim.WaitingOn != me.UserId ? $"for {claim.WaitingOnName}" : null;
+                var place = string.Join(", ", new[] { where, standIn }.Where(p => p is not null));
+                var args = new { id, at, userId = me.UserId, note };
+
+                if (req.Decision == "reject")
+                {
+                    if (at is not null)
+                        await conn.ExecuteAsync("UPDATE claim_approval SET status = 'rejected', decided_by = @userId, decided_at = now(), note = @note WHERE claim_id = @id AND level = @at", args, tx);
+                    await conn.ExecuteAsync("UPDATE claim SET status = 'rejected', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now() WHERE id = @id", args, tx);
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, "rejected", place.Length == 0 ? note : $"{Sentence(place)} {note}");
+                    await Audit.Log(conn, tx, http, me, "approval.reject", "claim", id, $"Rejected claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels });
+                    decided.Add(id);
+                    continue;
+                }
+
+                Approvals.Step? next = null;
+                if (at is not null)
+                {
+                    await conn.ExecuteAsync("UPDATE claim_approval SET status = 'approved', decided_by = @userId, decided_at = now(), note = @note WHERE claim_id = @id AND level = @at", args, tx);
+                    // If the level after it is their own, this approval covers that too.
+                    await conn.ExecuteAsync("""
+                        UPDATE claim_approval SET status = 'approved', decided_by = @userId, decided_at = now()
+                        WHERE claim_id = @id AND status = 'pending' AND approver_id = @userId
+                          AND level = (SELECT min(level) FROM claim_approval WHERE claim_id = @id AND status = 'pending')
+                        """, args, tx);
+                    next = (await Approvals.Steps(conn, id, tx)).FirstOrDefault(s => s.Status == "pending");
+                }
+
+                if (next is null)
+                {
+                    await conn.ExecuteAsync("UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now() WHERE id = @id", args, tx);
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, "approved", Said(place, null, note));
+                    await Audit.Log(conn, tx, http, me, "approval.approve", "claim", id, $"Approved claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels });
+                }
+                else
+                {
+                    await conn.ExecuteAsync("UPDATE claim SET updated_at = now() WHERE id = @id", args, tx);
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, "level_approved", Said(place, $"Goes to {next.ApproverName} next.", note));
+                    await Audit.Log(conn, tx, http, me, "approval.approve_level", "claim", id, $"Approved claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##} ({place}); it goes to {next.ApproverName} next", new { note, level = at, levels = claim.ApprovalLevels, next = next.ApproverName });
+                    forwarded.Add(new { id, to = next.ApproverName, level = next.Level });
+                }
                 decided.Add(id);
             }
             await tx.CommitAsync();
-            return Results.Ok(new { decided, skipped });
+            // decided: every claim this call acted on. forwarded: those of them that now wait at a later level.
+            return Results.Ok(new { decided, forwarded, skipped });
         });
+    }
+
+    private static string Sentence(string text) => char.ToUpperInvariant(text[0]) + text[1..] + ".";
+
+    /// <summary>A claim event's note: where in the order it happened, where the claim goes next, and what the approver wrote.</summary>
+    private static string? Said(string place, string? next, string? note)
+    {
+        var parts = new[] { place.Length == 0 ? null : Sentence(place), next, note }.Where(p => p is not null).ToList();
+        return parts.Count == 0 ? null : string.Join(" ", parts);
     }
 }

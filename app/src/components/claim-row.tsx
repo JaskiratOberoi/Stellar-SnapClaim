@@ -22,12 +22,24 @@ type Props = {
   index?: number;
   /** The last row in a card drops its hairline. */
   last?: boolean;
+  /** For a claim awaiting approval: say who it is with ("who", the default), only the level ("level", where the reader is that approver), or nothing. */
+  stage?: 'who' | 'level' | 'none';
 };
 
 /** One claim as a row inside a card: title and meta on the left, the amount in serif on the right, a hairline underneath. */
-export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onToggleSelect, index = 0, last }: Props) {
+export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onToggleSelect, index = 0, last, stage = 'who' }: Props) {
   const theme = useTheme();
   const flagged = claim.policy_flags.length > 0;
+  const levels = claim.approval_levels ?? 0;
+  const level = levels > 1 && claim.waiting_level ? `level ${claim.waiting_level} of ${levels}` : null;
+  const where =
+    claim.status !== 'submitted' || stage === 'none'
+      ? null
+      : stage === 'level'
+        ? level && `L${level.slice(1)}`
+        : claim.waiting_on_name
+          ? [`With ${claim.waiting_on_name}`, level].filter(Boolean).join(' · ')
+          : null;
   const meta = [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), claim.category?.name ?? 'Uncategorised', claim.vendor, claim.receipt_count === 0 ? 'No receipt' : null]
     .filter(Boolean)
     .join(' · ');
@@ -57,6 +69,11 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
           <ThemedText type="small" themeColor="textMuted" numberOfLines={1}>
             {meta}
           </ThemedText>
+          {where ? (
+            <ThemedText type="caption" themeColor="textSecondary" numberOfLines={1}>
+              {where}
+            </ThemedText>
+          ) : null}
           {flagged ? (
             <View style={styles.flag}>
               <SymbolView name={{ ios: 'exclamationmark.triangle.fill', android: 'warning', web: 'warning' }} size={13} tintColor={theme.warning} />

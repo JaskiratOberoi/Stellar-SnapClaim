@@ -7,9 +7,11 @@ using Npgsql;
 namespace SnapClaim.Api.Services;
 
 /// <summary>
-/// One person's month for the accounts mailbox: the claims that were approved
-/// (cleared ones included), as a table with a total. The same summary feeds
-/// the review screen and the mail, so what a reviewer reads is what is sent.
+/// One person's month, and nobody else's. For the accounts mailbox it is the
+/// claims that were approved (cleared ones included), as a table with a total;
+/// the same summary feeds the review screen and the mail, so what a reviewer
+/// reads is what is sent. For an export it is every claim the person submitted,
+/// each with where it stands, and the total still counts only the approved.
 /// </summary>
 public sealed class AccountsSummary(SnapClaimOptions options)
 {
@@ -19,7 +21,8 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         public string FullName { get; set; } = "";
         public string? EmployeeCode { get; set; }
         public string? Department { get; set; }
-        public string? ManagerName { get; set; }
+        /// <summary>Who approves this person's claims, in order: "Priya Approver, then Meera Admin".</summary>
+        public string? Approvers { get; set; }
     }
 
     public sealed class Line
@@ -32,11 +35,31 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         public string Category { get; set; } = "";
         public string Status { get; set; } = "";
         public decimal Amount { get; set; }
+        /// <summary>Everyone who approved it, in the order they did.</summary>
         public string? ApprovedBy { get; set; }
         public decimal TaxAmount { get; set; }
         public string? Notes { get; set; }
         public DateTime? DecidedAt { get; set; }
         public int ReceiptCount { get; set; }
+        public string? DecidedByName { get; set; }
+        public string? DecisionNote { get; set; }
+        public int ApprovalLevels { get; set; }
+        public int? WaitingLevel { get; set; }
+        public string? WaitingOnName { get; set; }
+
+        /// <summary>Approved or cleared: money the company owes the person.</summary>
+        public bool IsPayable => Status is "approved" or "cleared";
+
+        /// <summary>The status in one word, as it is written in the files.</summary>
+        public string Word => Status switch { "approved" => "Approved", "cleared" => "Cleared", "rejected" => "Rejected", _ => "Pending" };
+
+        /// <summary>Who stands behind that word: the approvers, whoever it is waiting on, or who rejected it and why.</summary>
+        public string Detail => Status switch
+        {
+            "approved" or "cleared" => string.IsNullOrWhiteSpace(ApprovedBy) ? "" : $"By {ApprovedBy}",
+            "rejected" => string.Join(": ", new[] { string.IsNullOrWhiteSpace(DecidedByName) ? null : $"By {DecidedByName}", DecisionNote }.Where(x => !string.IsNullOrWhiteSpace(x))),
+            _ => WaitingOnName is null ? "No approver set" : ApprovalLevels > 1 ? $"With {WaitingOnName}, level {WaitingLevel} of {ApprovalLevels}" : $"With {WaitingOnName}",
+        };
     }
 
     public sealed class Dispatch
@@ -55,23 +78,29 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         public required string Company { get; init; }
         public required string Currency { get; init; }
         public required string Timezone { get; init; }
+        /// <summary>False: only approved claims, for accounts. True: every submitted claim, for an export.</summary>
+        public bool Everything { get; init; }
         public required List<Line> Lines { get; init; }
-        public decimal Total => Lines.Sum(l => l.Amount);
-        /// <summary>Still with an approver, so not in the table.</summary>
+        public List<Line> Payable => Lines.Where(l => l.IsPayable).ToList();
+        /// <summary>What is owed: the approved claims, whatever else is listed.</summary>
+        public decimal Total => Lines.Where(l => l.IsPayable).Sum(l => l.Amount);
+        /// <summary>Still with an approver. Not in the table for accounts; in an export, listed as pending.</summary>
         public int Pending { get; init; }
         public decimal PendingAmount { get; init; }
         public int Rejected { get; init; }
+        public decimal RejectedAmount { get; init; }
         public Dispatch? LastSent { get; init; }
     }
 
     public sealed record Mail(string Subject, string Text, string Html);
 
-    public async Task<Summary?> Load(NpgsqlConnection conn, Guid companyId, Guid employeeId, string period)
+    public async Task<Summary?> Load(NpgsqlConnection conn, Guid companyId, Guid employeeId, string period, bool everything = false)
     {
-        var args = new { companyId, employeeId, period };
-        var person = await conn.QuerySingleOrDefaultAsync<Person>("""
-            SELECT e.id, e.full_name, e.employee_code, e.department, m.full_name AS manager_name
-            FROM app_user e LEFT JOIN app_user m ON m.id = e.manager_id
+        string[] statuses = everything ? ["submitted", "approved", "cleared", "rejected"] : ["approved", "cleared"];
+        var args = new { companyId, employeeId, period, statuses };
+        var person = await conn.QuerySingleOrDefaultAsync<Person>($"""
+            SELECT e.id, e.full_name, e.employee_code, e.department, {Approvals.NamesSql} AS approvers
+            FROM app_user e
             WHERE e.id = @employeeId AND e.company_id = @companyId
             """, args);
         if (person is null) return null;
@@ -80,16 +109,25 @@ public sealed class AccountsSummary(SnapClaimOptions options)
             "SELECT name, currency::text, timezone FROM company WHERE id = @companyId", args);
         var lines = (await conn.QueryAsync<Line>("""
             SELECT c.id, c.claim_no, c.spent_on, c.title, c.vendor, coalesce(k.name, 'Uncategorised') AS category,
-                   c.status::text AS status, c.amount, d.full_name AS approved_by, c.tax_amount, c.notes, c.decided_at,
-                   (SELECT count(*) FROM receipt r WHERE r.claim_id = c.id)::int AS receipt_count
+                   c.status::text AS status, c.amount, c.tax_amount, c.notes, c.decided_at,
+                   coalesce((SELECT string_agg(u.full_name, ', ' ORDER BY s.level) FROM claim_approval s JOIN app_user u ON u.id = coalesce(s.decided_by, s.approver_id)
+                              WHERE s.claim_id = c.id AND s.status = 'approved'), d.full_name) AS approved_by,
+                   d.full_name AS decided_by_name, c.decision_note,
+                   (SELECT count(*) FROM receipt r WHERE r.claim_id = c.id)::int AS receipt_count,
+                   (SELECT count(*) FROM claim_approval s WHERE s.claim_id = c.id)::int AS approval_levels,
+                   w.level AS waiting_level, w.approver_name AS waiting_on_name
             FROM claim c LEFT JOIN category k ON k.id = c.category_id LEFT JOIN app_user d ON d.id = c.decided_by
-            WHERE c.company_id = @companyId AND c.employee_id = @employeeId AND c.period = @period AND c.status IN ('approved', 'cleared')
+            LEFT JOIN LATERAL (
+                SELECT s.level, a.full_name AS approver_name FROM claim_approval s JOIN app_user a ON a.id = s.approver_id
+                WHERE s.claim_id = c.id AND s.status = 'pending' AND c.status = 'submitted' ORDER BY s.level LIMIT 1) w ON true
+            WHERE c.company_id = @companyId AND c.employee_id = @employeeId AND c.period = @period AND c.status = ANY(@statuses::claim_status[])
             ORDER BY c.spent_on, c.claim_no
             """, args)).ToList();
-        var rest = await conn.QuerySingleAsync<(int pending, decimal pending_amount, int rejected)>("""
+        var rest = await conn.QuerySingleAsync<(int pending, decimal pending_amount, int rejected, decimal rejected_amount)>("""
             SELECT count(*) FILTER (WHERE status = 'submitted')::int,
                    coalesce(sum(amount) FILTER (WHERE status = 'submitted'), 0),
-                   count(*) FILTER (WHERE status = 'rejected')::int
+                   count(*) FILTER (WHERE status = 'rejected')::int,
+                   coalesce(sum(amount) FILTER (WHERE status = 'rejected'), 0)
             FROM claim WHERE company_id = @companyId AND employee_id = @employeeId AND period = @period
             """, args);
         var last = await conn.QuerySingleOrDefaultAsync<Dispatch>("""
@@ -102,7 +140,7 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         return new Summary
         {
             Employee = person, Period = period, Company = company.name, Currency = company.currency.Trim(), Timezone = company.timezone,
-            Lines = lines, Pending = rest.pending, PendingAmount = rest.pending_amount, Rejected = rest.rejected, LastSent = last,
+            Everything = everything, Lines = lines, Pending = rest.pending, PendingAmount = rest.pending_amount, Rejected = rest.rejected, RejectedAmount = rest.rejected_amount, LastSent = last,
         };
     }
 
@@ -122,7 +160,7 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         var facts = new List<(string Label, string Value)> { ("Employee", s.Employee.FullName) };
         if (!string.IsNullOrWhiteSpace(s.Employee.EmployeeCode)) facts.Add(("Employee code", s.Employee.EmployeeCode!));
         if (!string.IsNullOrWhiteSpace(s.Employee.Department)) facts.Add(("Department", s.Employee.Department!));
-        if (!string.IsNullOrWhiteSpace(s.Employee.ManagerName)) facts.Add(("Approver", s.Employee.ManagerName!));
+        if (!string.IsNullOrWhiteSpace(s.Employee.Approvers)) facts.Add(("Approvers", s.Employee.Approvers!));
         facts.Add(("Month", month));
         facts.Add(("Approved claims", s.Lines.Count.ToString(CultureInfo.InvariantCulture)));
         facts.Add(("Total payable", total));

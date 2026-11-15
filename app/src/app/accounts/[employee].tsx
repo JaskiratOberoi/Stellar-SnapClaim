@@ -1,10 +1,11 @@
 import { router, useLocalSearchParams } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useState, type ComponentProps, type ReactNode } from 'react';
-import { Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { StyleSheet, useWindowDimensions, View } from 'react-native';
 
 import { Button } from '@/components/button';
 import { Field } from '@/components/field';
+import { FilesCard } from '@/components/files-card';
 import { Card, EmptyNote, ErrorNote, Loading, Screen } from '@/components/screen';
 import { ThemedText } from '@/components/themed-text';
 import { Fonts, PhoneWidth, Radius, Spacing } from '@/constants/theme';
@@ -14,7 +15,7 @@ import { CheckDraw } from '@/motion/check-draw';
 import { Presence } from '@/motion/presence';
 import { Reveal } from '@/motion/reveal';
 import { Sheet } from '@/motion/sheet';
-import { api, ApiError, describeError, downloadFile } from '@/services/api';
+import { api, ApiError, describeError } from '@/services/api';
 import { currentPeriod, formatDateTime, formatDay, formatMoneyExact, formatMonth, pluralise } from '@/services/format';
 import type { AccountsSummary } from '@/services/types';
 
@@ -36,7 +37,6 @@ export default function SendToAccountsScreen() {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [sent, setSent] = useState<{ to: string } | null>(null);
-  const [opening, setOpening] = useState<string | null>(null);
 
   const money = (n: number) => formatMoneyExact(n, data?.currency);
   const month = formatMonth(period);
@@ -54,18 +54,6 @@ export default function SendToAccountsScreen() {
       if (err instanceof ApiError && err.code === 'changed') reload();
     } finally {
       setBusy(false);
-    }
-  };
-
-  const open = async (file: AccountsSummary['attachments'][number]) => {
-    setOpening(file.kind);
-    setProblem(null);
-    try {
-      await downloadFile(file.path, file.name);
-    } catch (err) {
-      setProblem(describeError(err));
-    } finally {
-      setOpening(null);
     }
   };
 
@@ -175,27 +163,12 @@ export default function SendToAccountsScreen() {
             )}
 
             {data.rows.length > 0 ? (
-              <Card style={styles.files}>
-                <ThemedText type="caption" themeColor="textSecondary" style={styles.filesTitle}>
-                  Attached to the mail
-                </ThemedText>
-                {data.attachments.map((file) => (
-                  <View key={file.kind} style={[styles.file, { borderTopColor: theme.border }]}>
-                    <SymbolView
-                      name={file.kind === 'xlsx' ? { ios: 'tablecells', android: 'table_chart', web: 'table_chart' } : { ios: 'doc.richtext', android: 'picture_as_pdf', web: 'picture_as_pdf' }}
-                      size={20}
-                      tintColor={theme.textSecondary}
-                    />
-                    <View style={styles.fileText}>
-                      <ThemedText type="small">{file.kind === 'xlsx' ? 'Excel summary' : 'Claims with receipts, PDF'}</ThemedText>
-                      <ThemedText type="caption" themeColor="textMuted">
-                        {file.kind === 'xlsx' ? 'Date, expense, type, amount, and whether a receipt is attached.' : 'One page for each receipt: the claim on top, the receipt below it.'}
-                      </ThemedText>
-                    </View>
-                    <Button title={Platform.OS === 'web' ? 'Download' : 'Open'} variant="secondary" compact loading={opening === file.kind} disabled={opening !== null && opening !== file.kind} onPress={() => open(file)} />
-                  </View>
-                ))}
-              </Card>
+              <FilesCard
+                title="Attached to the mail"
+                files={data.attachments}
+                about={{ xlsx: 'Date, expense, type, amount, and whether a receipt is attached.', pdf: 'One page for each receipt: the claim on top, the receipt below it.' }}
+                onProblem={setProblem}
+              />
             ) : null}
 
             {bare > 0 ? (
@@ -278,10 +251,6 @@ const styles = StyleSheet.create({
   totalRow: { flexDirection: 'row', alignItems: 'baseline', gap: Spacing.two, paddingHorizontal: Spacing.three, paddingVertical: Spacing.three, borderTopWidth: 1 },
   totalLabel: { flex: 1 },
   total: { fontFamily: Fonts.serif, fontSize: 22, lineHeight: 28 },
-  files: { padding: 0, gap: 0, overflow: 'hidden' },
-  filesTitle: { fontWeight: 600, paddingHorizontal: Spacing.three, paddingVertical: Spacing.two },
-  file: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three, paddingHorizontal: Spacing.three, paddingVertical: Spacing.two + Spacing.half, borderTopWidth: StyleSheet.hairlineWidth },
-  fileText: { flex: 1, gap: Spacing.half },
   aside: { flexDirection: 'row', gap: Spacing.two, marginHorizontal: Spacing.three, padding: Spacing.three, borderRadius: Radius.small },
   asideIcon: { marginTop: 2 },
   asideText: { flex: 1 },

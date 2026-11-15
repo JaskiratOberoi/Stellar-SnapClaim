@@ -22,7 +22,7 @@ import { GrowBar } from '@/motion/grow-bar';
 import { Presence } from '@/motion/presence';
 import { Reveal } from '@/motion/reveal';
 import { Tap } from '@/motion/tap';
-import { api, describeError, downloadFile } from '@/services/api';
+import { api, describeError } from '@/services/api';
 import { currentPeriod, formatDateTime, formatMoney, formatMonth, pluralise, shiftPeriod } from '@/services/format';
 import type { MonthDetail } from '@/services/types';
 
@@ -37,26 +37,13 @@ export default function ReportsScreen() {
       reload();
     }, [reload]),
   );
-  const [busy, setBusy] = useState<'export' | 'close' | null>(null);
+  const [busy, setBusy] = useState<'close' | null>(null);
   const [confirmClose, setConfirmClose] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   useTourOnce(reportsTour(can('months.close')), data !== null);
   const currency = company?.currency;
   const money = useCallback((n: number) => formatMoney(Math.round(n), currency), [currency]);
   const whole = (n: number) => String(Math.round(n));
-
-  const exportExcel = async () => {
-    setBusy('export');
-    setNotice(null);
-    try {
-      await downloadFile(`/api/v1/months/${period}/export.xlsx`, `SnapClaim-${period}.xlsx`);
-      setNotice('Excel workbook downloaded.');
-    } catch (err) {
-      setNotice(describeError(err));
-    } finally {
-      setBusy(null);
-    }
-  };
 
   const closeMonth = async () => {
     if (!confirmClose) {
@@ -67,7 +54,7 @@ export default function ReportsScreen() {
     setNotice(null);
     try {
       const r = await api<{ newly_cleared: number; cleared_total: number; still_pending: number }>(`/api/v1/months/${period}/close`, { body: { note: null } });
-      setNotice(`Cleared ${pluralise(r.newly_cleared, 'claim')}${r.still_pending ? `; ${r.still_pending} still awaiting a manager` : ''}.`);
+      setNotice(`Cleared ${pluralise(r.newly_cleared, 'claim')}${r.still_pending ? `; ${r.still_pending} still awaiting approval` : ''}.`);
       setConfirmClose(false);
       reload();
     } catch (err) {
@@ -83,7 +70,7 @@ export default function ReportsScreen() {
   const max = data ? Math.max(...data.by_category.map((x) => x.approved_amount + x.pending_amount), 1) : 1;
 
   return (
-    <Screen title="Month-end review" subtitle="The month by person and by category. Send each person's approved claims to accounts, export the workbook, then close the month." scroll>
+    <Screen title="Month-end review" subtitle="The month by person and by category. Export a person's own claims or send the approved ones to accounts, then close the month." scroll>
       <>
         <GuideTarget id="month-nav" style={[styles.nav, { borderColor: theme.border }]}>
           <Tap accessibilityRole="button" accessibilityLabel="Previous month" scale={0.88} hitSlop={8} onPress={() => setPeriod(shiftPeriod(period, -1))} style={styles.navButton}>
@@ -115,7 +102,7 @@ export default function ReportsScreen() {
           <>
             <View style={[styles.grid, wide && styles.gridWide]}>
               <Reveal key={`p${period}`} y={10} style={styles.cell}>
-                <StatCard tone="amber" icon={STATUS_ICON.submitted} label="Pending" trailing={pluralise(m.submitted, 'claim')} value={m.pending_amount} format={money} fraction={grand ? m.pending_amount / grand : 0} note="Still with a manager" />
+                <StatCard tone="amber" icon={STATUS_ICON.submitted} label="Pending" trailing={pluralise(m.submitted, 'claim')} value={m.pending_amount} format={money} fraction={grand ? m.pending_amount / grand : 0} note="Still with an approver" />
               </Reveal>
               <Reveal key={`a${period}`} y={10} delay={50} style={styles.cell}>
                 <StatCard tone="indigo" icon={STATUS_ICON.approved} label="Approved" trailing={pluralise(m.approved, 'claim')} value={m.approved_amount} format={money} fraction={grand ? m.approved_amount / grand : 0} note="Clears when the month closes" delay={50} />
@@ -126,12 +113,11 @@ export default function ReportsScreen() {
                 <StatCard tone="green" icon={STATUS_ICON.cleared} label="Cleared" trailing={pluralise(m.cleared, 'claim')} value={m.cleared_amount} format={money} fraction={grand ? m.cleared_amount / grand : 0} note="Ready for payroll" delay={100} />
               </Reveal>
               <Reveal key={`r${period}`} y={10} delay={150} style={styles.cell}>
-                <StatCard tone="pink" icon={STATUS_ICON.rejected} label="Rejected" trailing="Sent back" value={m.rejected} format={whole} unit={`/ ${pluralise(m.submitted + m.approved + m.cleared + m.rejected, 'claim')}`} note="With a note from the manager" delay={150} />
+                <StatCard tone="pink" icon={STATUS_ICON.rejected} label="Rejected" trailing="Sent back" value={m.rejected} format={whole} unit={`/ ${pluralise(m.submitted + m.approved + m.cleared + m.rejected, 'claim')}`} note="With a note from the approver" delay={150} />
               </Reveal>
             </View>
 
             <GuideTarget id="month-actions" style={styles.actions}>
-              <Button title="Export Excel" variant="secondary" icon={{ ios: 'tablecells', android: 'table_chart', web: 'table_chart' }} loading={busy === 'export'} disabled={busy !== null} onPress={exportExcel} />
               {can('months.close') ? (
                 <Button
                   title={confirmClose ? `Confirm: clear ${pluralise(m.approved, 'approved claim')}` : 'Close month'}
@@ -151,12 +137,13 @@ export default function ReportsScreen() {
             </Presence>
             {m.submitted > 0 ? (
               <ThemedText type="small" style={[styles.notice, { color: theme.warning }]}>
-                {pluralise(m.submitted, 'claim')} still await a manager. Closing clears only approved claims; the rest stay open.
+                {pluralise(m.submitted, 'claim')} still await approval. Closing clears only approved claims; the rest stay open.
               </ThemedText>
             ) : null}
 
             <Reveal key={`t${period}`} y={10} delay={80}>
               <SectionTitle>By employee</SectionTitle>
+              <GuideTarget id="month-people">
               {data.by_employee.length === 0 ? (
                 <Card style={styles.emptyCard}>
                   <LedgerArt width={160} />
@@ -177,8 +164,8 @@ export default function ReportsScreen() {
                             <ThemedText type="medium" numberOfLines={1}>
                               {e.full_name}
                             </ThemedText>
-                            <ThemedText type="small" themeColor="textMuted" numberOfLines={1}>
-                              {[e.employee_code, e.department, e.manager_name ? `→ ${e.manager_name}` : null].filter(Boolean).join(' · ')}
+                            <ThemedText type="small" themeColor="textMuted" numberOfLines={2}>
+                              {[e.employee_code, e.department, e.approver_names ? `→ ${e.approver_names.split(', then ').join(' → ')}` : null].filter(Boolean).join(' · ')}
                             </ThemedText>
                           </View>
                           <View style={styles.tdAmount}>
@@ -189,28 +176,39 @@ export default function ReportsScreen() {
                             </ThemedText>
                           </View>
                         </View>
-                        <View style={styles.trSend}>
-                          <View style={styles.sendState}>
+                        <View style={[styles.trSend, wide && styles.trSendWide]}>
+                          <View style={[styles.sendState, wide && styles.sendStateWide]}>
                             {sent && !changed && e.payable > 0 ? <SymbolView name={{ ios: 'checkmark.circle.fill', android: 'check_circle', web: 'check_circle' }} size={14} tintColor={stateColor} /> : null}
                             <ThemedText type="caption" style={[styles.sendStateText, { color: stateColor }]}>
                               {state}
                             </ThemedText>
                           </View>
-                          {e.payable > 0 ? (
+                          <View style={styles.rowButtons}>
+                            {/* This person's claims and nobody else's, whatever their status. */}
                             <Button
-                              title={sent && !changed ? 'Send again' : 'Send to accounts'}
+                              title="Export"
                               variant="secondary"
                               compact
-                              icon={{ ios: 'paperplane', android: 'send', web: 'send' }}
-                              onPress={() => router.push({ pathname: '/accounts/[employee]', params: { employee: e.employee_id, period } })}
+                              icon={{ ios: 'square.and.arrow.down', android: 'download', web: 'download' }}
+                              onPress={() => router.push({ pathname: '/export/[employee]', params: { employee: e.employee_id, period } })}
                             />
-                          ) : null}
+                            {e.payable > 0 ? (
+                              <Button
+                                title={sent && !changed ? 'Send again' : 'Send to accounts'}
+                                variant="secondary"
+                                compact
+                                icon={{ ios: 'paperplane', android: 'send', web: 'send' }}
+                                onPress={() => router.push({ pathname: '/accounts/[employee]', params: { employee: e.employee_id, period } })}
+                              />
+                            ) : null}
+                          </View>
                         </View>
                       </View>
                     );
                   })}
                 </Card>
               )}
+              </GuideTarget>
 
               <SectionTitle>By category</SectionTitle>
               {data.by_category.length === 0 ? (
@@ -266,8 +264,12 @@ const styles = StyleSheet.create({
   emptyCard: { alignItems: 'center', gap: 0 },
   tr: { gap: Spacing.two, paddingVertical: Spacing.two + Spacing.half },
   trTop: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },
-  trSend: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: Spacing.two, minHeight: 36 },
-  sendState: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: Spacing.one },
+  // On a phone the two buttons need the row to themselves, so where the month stands with accounts sits above them.
+  trSend: { gap: Spacing.two },
+  trSendWide: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 36 },
+  sendState: { flexDirection: 'row', alignItems: 'center', gap: Spacing.one },
+  sendStateWide: { flex: 1 },
+  rowButtons: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'flex-end', gap: Spacing.two },
   sendStateText: { flexShrink: 1 },
   tdName: { flex: 1, gap: Spacing.half },
   tdAmount: { alignItems: 'flex-end', gap: Spacing.half },

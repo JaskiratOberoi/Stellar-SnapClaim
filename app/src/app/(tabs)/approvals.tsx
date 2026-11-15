@@ -32,7 +32,7 @@ export default function ApprovalsScreen() {
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const wide = width >= PhoneWidth;
-  const { company } = useSession();
+  const { company, user } = useSession();
   const { data, error, loading, reload } = useRequest(() => api<ApprovalQueue>('/api/v1/approvals/'), []);
   useFocusEffect(
     useCallback(() => {
@@ -51,9 +51,24 @@ export default function ApprovalsScreen() {
   const money = useCallback((n: number) => formatMoney(Math.round(n), currency), [currency]);
   const whole = (n: number) => String(Math.round(n));
   const all = data?.items ?? [];
-  const items = all.filter((c) => !onlyFlagged || c.policy_flags.length > 0);
-  const chosen = items.filter((c) => selected.has(c.id));
+  const shown = all.filter((c) => !onlyFlagged || c.policy_flags.length > 0);
+  // At this person's own level (or at nobody's: a claim with no approvers waits for the super admin)...
+  const yours = (c: Claim) => c.waiting_on_id == null || c.waiting_on_id === user?.id;
+  const items = shown.filter(yours);
+  // ...and, for the super admin only, claims waiting at someone else's level, where they may step in.
+  const others = shown.filter((c) => !yours(c));
+  const chosen = shown.filter((c) => selected.has(c.id));
   const chosenAmount = chosen.reduce((s, c) => s + c.amount, 0);
+  const allTicked = items.length > 0 && items.every((c) => selected.has(c.id));
+  const tickAll = () =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const c of items) {
+        if (allTicked) next.delete(c.id);
+        else next.add(c.id);
+      }
+      return next;
+    });
 
   const toggle = (claim: Claim) =>
     setSelected((prev) => {
@@ -72,15 +87,19 @@ export default function ApprovalsScreen() {
     setBusy(true);
     setNotice(null);
     try {
-      const result = await api<{ decided: string[]; skipped: { id: string; reason: string }[] }>('/api/v1/approvals/decide', {
+      const result = await api<{ decided: string[]; forwarded?: { id: string; to: string }[]; skipped: { id: string; reason: string }[] }>('/api/v1/approvals/decide', {
         body: { claim_ids: chosen.map((c) => c.id), decision, note: note.trim() || null },
       });
-      setNotice(`${decision === 'approve' ? 'Approved' : 'Rejected'} ${pluralise(result.decided.length, 'claim')}${result.skipped.length ? `, ${result.skipped.length} skipped` : ''}`);
+      // An approval at one level of several sends the claim on rather than finishing it; say where it went.
+      const onward = result.forwarded ?? [];
+      const next = [...new Set(onward.map((f) => f.to))].join(' and ');
+      const goes = onward.length === 0 ? '' : `. ${onward.length < result.decided.length ? `${onward.length} of them go` : onward.length === 1 ? 'It goes' : 'They go'} to ${next} next`;
+      setNotice(`${decision === 'approve' ? 'Approved' : 'Rejected'} ${pluralise(result.decided.length, 'claim')}${result.skipped.length ? `, ${result.skipped.length} skipped` : ''}${goes}`);
       setSelected(new Set());
       setNote('');
       setRejecting(false);
       reload();
-      setTimeout(() => setNotice(null), 4000);
+      setTimeout(() => setNotice(null), 6000);
     } catch (err) {
       setNotice(describeError(err));
     } finally {
@@ -89,7 +108,7 @@ export default function ApprovalsScreen() {
   };
 
   return (
-    <Screen title="Approvals" subtitle="Submitted claims from your team. Tick what you have checked and decide in one go." scroll bottomSpace={80}>
+    <Screen title="Approvals" subtitle="Claims waiting at your level. Tick what you have checked and decide in one go." scroll bottomSpace={80}>
       <>
         <View style={[styles.grid, wide && styles.gridWide]}>
           <Reveal y={10} style={styles.cell}>
@@ -144,7 +163,7 @@ export default function ApprovalsScreen() {
           trailing={
             items.length ? (
               <GuideTarget id="queue">
-                <Chip label={selected.size === items.length ? 'Clear' : 'Select all'} onPress={() => setSelected(selected.size === items.length ? new Set() : new Set(items.map((c) => c.id)))} />
+                <Chip label={allTicked ? 'Clear' : 'Select all'} onPress={tickAll} />
               </GuideTarget>
             ) : undefined
           }>
@@ -153,14 +172,28 @@ export default function ApprovalsScreen() {
               <View style={styles.emptyArt}>
                 <InboxArt width={168} />
               </View>
-              <EmptyNote>{onlyFlagged ? 'Nothing flagged. Every submitted claim is within policy.' : 'Nothing waiting for you. Submitted claims from your team land here, ready to tick and approve.'}</EmptyNote>
+              <EmptyNote>{onlyFlagged ? 'Nothing flagged. Every submitted claim is within policy.' : 'Nothing waiting for you. Claims land here when they reach your level, ready to tick and approve.'}</EmptyNote>
             </>
           ) : null}
           {items.map((c, i) => (
-            <ClaimRow key={c.id} claim={c} index={i} showEmployee showStatus={false} selected={selected.has(c.id)} onToggleSelect={toggle} last={i === items.length - 1} />
+            <ClaimRow key={c.id} claim={c} index={i} showEmployee showStatus={false} stage="level" selected={selected.has(c.id)} onToggleSelect={toggle} last={i === items.length - 1} />
           ))}
         </GroupCard>
         </GuideTarget>
+        {others.length > 0 ? (
+          <View style={styles.others}>
+            <GroupCard
+              tone="sage"
+              icon={{ ios: 'person.2.fill', android: 'group', web: 'group' }}
+              kicker={pluralise(others.length, 'claim')}
+              title="With others"
+              subtitle="Tick one to step in for its approver">
+              {others.map((c, i) => (
+                <ClaimRow key={c.id} claim={c} index={i} showEmployee showStatus={false} selected={selected.has(c.id)} onToggleSelect={toggle} last={i === others.length - 1} />
+              ))}
+            </GroupCard>
+          </View>
+        ) : null}
       </>
       <Presence
         visible={chosen.length > 0 || notice !== null}
@@ -198,6 +231,7 @@ const styles = StyleSheet.create({
   cell: { flex: 1 },
   chips: { flexDirection: 'row', gap: Spacing.two },
   emptyArt: { alignItems: 'center', paddingTop: Spacing.two },
+  others: { paddingTop: Spacing.three },
   bar: {
     position: 'absolute',
     left: Spacing.three,

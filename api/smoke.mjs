@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 // End-to-end smoke test against a dev API seeded with SNAPCLAIM_SEED_DEV=true.
 //   node api/smoke.mjs http://localhost:8097
-// Walks the whole flow: employee uploads a receipt and files a claim, manager
-// approves, director reviews the month, downloads the Excel and closes it.
+// Walks the whole flow: employee uploads a receipt and files a claim, it passes
+// two levels of approval (manager, then director), the director reviews the
+// month, exports one person's claims, sends them to accounts and closes it.
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join as joinPath } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 const base = (process.argv[2] ?? 'http://localhost:8097').replace(/\/$/, '');
 let step = 0;
@@ -43,6 +42,25 @@ log(`API healthy at ${base}`);
 const ravi = await login('ravi@snapclaim.local', 'Employee123!');
 assert.equal(ravi.user.role, 'employee');
 log(`Signed in as ${ravi.user.full_name} (${ravi.company.name}, ${ravi.company.currency})`);
+
+// Approval in levels: Ravi's claims go to the manager first, then the director.
+const manager = await login('manager@snapclaim.local', 'Manager123!');
+const director = await login('director@snapclaim.local', 'Director123!');
+const anita = await login('anita@snapclaim.local', 'Employee123!');
+const superAdmin = await login('admin@snapclaim.local', 'ChangeMe123!');
+const superToken = superAdmin.access_token;
+const raviProfile = { email: ravi.user.email, full_name: ravi.user.full_name, role: 'employee', employee_code: ravi.user.employee_code, department: ravi.user.department };
+const twoLevels = [manager.user.id, director.user.id];
+const setApprovers = (ids) => call('PUT', `/api/v1/admin/users/${ravi.user.id}`, { token: superToken, body: { ...raviProfile, approver_ids: ids } });
+for (const [bad, why] of [[[ravi.user.id], 'themself'], [[manager.user.id, manager.user.id], 'the same person twice'], [[anita.user.id], 'an employee']]) {
+  const refused = await setApprovers(bad);
+  assert.equal(refused.status, 400, `approvers cannot be ${why}: ${JSON.stringify(refused.data)}`);
+}
+const chained = await setApprovers(twoLevels);
+assert.equal(chained.status, 200, JSON.stringify(chained.data));
+assert.deepEqual(chained.data.approvers.map((a) => a.id), twoLevels, 'the approvers come back in order');
+assert.equal(chained.data.manager_id, manager.user.id, 'the first approver is also the manager');
+log(`Approvers for ${ravi.user.full_name}: ${chained.data.approvers.map((a) => a.full_name).join(', then ')}; themself, a repeat and an employee are refused`);
 
 const cats = await call('GET', '/api/v1/categories', { token: ravi.access_token });
 assert.ok(cats.data.items.length >= 5, 'categories seeded');
@@ -100,18 +118,20 @@ assert.equal(created.status, 201, JSON.stringify(created.data));
 const claim = created.data.claim;
 assert.equal(claim.status, 'submitted');
 assert.equal(created.data.receipts.length, 1);
-log(`Claim #${claim.claim_no} submitted for ${claim.amount} with ${claim.policy_flags.length} flag(s)`);
+assert.equal(claim.approval_levels, 2, 'the claim took both levels');
+assert.equal(claim.waiting_level, 1);
+assert.equal(claim.waiting_on_id, manager.user.id, 'it waits on the first approver');
+assert.deepEqual(created.data.approvals.map((a) => [a.level, a.approver_id, a.status]), [[1, manager.user.id, 'pending'], [2, director.user.id, 'pending']]);
+log(`Claim #${claim.claim_no} submitted for ${claim.amount} with ${claim.policy_flags.length} flag(s); level 1 of 2 is with ${claim.waiting_on_name}`);
 
 const mine = await call('GET', '/api/v1/claims/?scope=mine', { token: ravi.access_token });
 assert.ok(mine.data.items.some((c) => c.id === claim.id));
 log(`Employee sees ${mine.data.total} claim(s) of their own`);
 
-const anita = await login('anita@snapclaim.local', 'Employee123!');
 const peek = await call('GET', `/api/v1/claims/${claim.id}`, { token: anita.access_token });
 assert.equal(peek.status, 403, 'another employee cannot read the claim');
 log('Another employee is refused the claim');
 
-const manager = await login('manager@snapclaim.local', 'Manager123!');
 const queue = await call('GET', '/api/v1/approvals/', { token: manager.access_token });
 assert.ok(queue.data.items.some((c) => c.id === claim.id), 'claim is in the manager queue');
 log(`Manager queue: ${queue.data.total} pending, ${queue.data.flagged} flagged, total ${queue.data.total_amount}`);
@@ -120,12 +140,67 @@ const image = await call('GET', `/api/v1/receipts/${receipt.id}/image`, { token:
 assert.equal(image.status, 200);
 log(`Manager can open the receipt image (${image.data.byteLength} bytes)`);
 
+// Level 2 cannot go first.
+const early = await call('GET', '/api/v1/approvals/', { token: director.access_token });
+assert.ok(!early.data.items.some((c) => c.id === claim.id), 'the claim is not in the second approver\'s queue yet');
+const jump = await call('POST', '/api/v1/approvals/decide', { token: director.access_token, body: { claim_ids: [claim.id], decision: 'approve', note: null } });
+assert.deepEqual(jump.data.decided, []);
+assert.equal(jump.data.skipped[0].reason, 'not_your_turn', 'the second approver cannot decide before the first');
+log('The second approver neither sees the claim in their queue nor can decide it early');
+
 const decide = await call('POST', '/api/v1/approvals/decide', { token: manager.access_token, body: { claim_ids: [claim.id], decision: 'approve', note: 'OK, team lunch' } });
 assert.equal(decide.status, 200);
 assert.deepEqual(decide.data.decided, [claim.id]);
-log('Manager approved in one tap');
+assert.deepEqual(decide.data.forwarded.map((f) => [f.id, f.to, f.level]), [[claim.id, director.user.full_name, 2]], 'it moves to level 2');
+const between = (await call('GET', `/api/v1/claims/${claim.id}`, { token: ravi.access_token })).data;
+assert.equal(between.claim.status, 'submitted', 'one approval of two leaves it pending');
+assert.equal(between.claim.waiting_level, 2);
+assert.equal(between.claim.waiting_on_id, director.user.id);
+assert.deepEqual(between.approvals.map((a) => a.status), ['approved', 'pending']);
+const again = await call('POST', '/api/v1/approvals/decide', { token: manager.access_token, body: { claim_ids: [claim.id], decision: 'approve', note: null } });
+assert.equal(again.data.skipped[0]?.reason, 'not_your_turn', 'the first approver cannot approve twice');
+const notYet = await call('GET', `/api/v1/months/${period}/accounts/${ravi.user.id}`, { token: director.access_token });
+assert.ok(!notYet.data.rows.some((r) => r.claim_no === claim.claim_no), 'a claim between levels is not payable yet');
+log(`Manager approved level 1; the claim is still pending, now with ${between.claim.waiting_on_name}`);
 
-const director = await login('director@snapclaim.local', 'Director123!');
+const final = await call('POST', '/api/v1/approvals/decide', { token: director.access_token, body: { claim_ids: [claim.id], decision: 'approve', note: null } });
+assert.deepEqual(final.data.decided, [claim.id]);
+assert.deepEqual(final.data.forwarded, []);
+const done = (await call('GET', `/api/v1/claims/${claim.id}`, { token: ravi.access_token })).data;
+assert.equal(done.claim.status, 'approved', 'the last level approves the claim');
+assert.equal(done.claim.decided_by_name, director.user.full_name);
+assert.deepEqual(done.approvals.map((a) => a.status), ['approved', 'approved']);
+log('Director approved level 2: the claim is approved');
+
+// A second claim: the super admin stands in at level 1, level 2 rejects, and it starts again from level 1.
+const second = (await call('POST', '/api/v1/claims/', { token: ravi.access_token, body: { title: 'Tea for visitors', category_id: meals.id, amount: 150, spent_on: spentOn, submit: true } })).data;
+assert.equal(second.claim.status, 'submitted', JSON.stringify(second));
+const decideAs = (token, decision, note = null) => call('POST', '/api/v1/approvals/decide', { token, body: { claim_ids: [second.claim.id], decision, note } });
+const everything = await call('GET', '/api/v1/approvals/', { token: superToken });
+assert.ok(everything.data.items.some((c) => c.id === second.claim.id && c.waiting_on_id === manager.user.id), 'the super admin sees claims waiting on other approvers');
+assert.ok(everything.data.elsewhere >= 1, 'and they are counted apart from their own');
+const stoodIn = await decideAs(superToken, 'approve');
+assert.deepEqual(stoodIn.data.forwarded.map((f) => f.to), [director.user.full_name], 'standing in at level 1 passes it to level 2');
+const rejected = await decideAs(director.access_token, 'reject', 'Use the pantry budget');
+assert.deepEqual(rejected.data.decided, [second.claim.id]);
+const sentBack = (await call('GET', `/api/v1/claims/${second.claim.id}`, { token: ravi.access_token })).data;
+assert.equal(sentBack.claim.status, 'rejected', 'a rejection at level 2 rejects the claim');
+assert.equal(sentBack.claim.decision_note, 'Use the pantry budget');
+assert.deepEqual(sentBack.approvals.map((a) => [a.status, a.decided_by_name]), [['approved', superAdmin.user.full_name], ['rejected', null]], 'level 1 shows who stood in');
+const resubmitted = await call('POST', `/api/v1/claims/${second.claim.id}/submit`, { token: ravi.access_token });
+assert.equal(resubmitted.data.claim.waiting_level, 1, 'a resubmitted claim starts again from level 1');
+assert.deepEqual(resubmitted.data.approvals.map((a) => a.status), ['pending', 'pending']);
+log('Super admin stood in at level 1, level 2 rejected with a note, and the resubmitted claim starts from level 1');
+
+// Changing a person's approvers moves their waiting claims onto the new order.
+await decideAs(manager.access_token, 'approve');
+const shrunk = await setApprovers([manager.user.id]);
+assert.equal(shrunk.status, 200, JSON.stringify(shrunk.data));
+const settled = (await call('GET', `/api/v1/claims/${second.claim.id}`, { token: ravi.access_token })).data;
+assert.equal(settled.claim.status, 'approved', 'with the second approver removed, the first approval is enough');
+assert.equal((await setApprovers(twoLevels)).status, 200);
+log('Removing the second approver approved the claim that was waiting on them; both approvers are back');
+
 const month = await call('GET', `/api/v1/months/${period}`, { token: director.access_token });
 assert.equal(month.status, 200);
 assert.ok(month.data.month.approved >= 1);
@@ -133,10 +208,12 @@ log(`Director month view: ${month.data.month.approved} approved, ${month.data.by
 
 // People: an admin onboards employees and approvers; the senior roles stay with the super admin.
 const stamp = Date.now().toString(36);
+// manager_id alone is what an older copy of the app sends: it becomes the only approver.
 const newcomer = { email: `smoke-${stamp}@snapclaim.local`, full_name: 'Smoke Newcomer', role: 'employee', manager_id: manager.user.id, password: 'Welcome123!' };
 const onboarded = await call('POST', '/api/v1/admin/users', { token: director.access_token, body: newcomer });
 assert.equal(onboarded.status, 201, JSON.stringify(onboarded.data));
 assert.equal(onboarded.data.role, 'employee');
+assert.deepEqual(onboarded.data.approvers.map((a) => a.id), [manager.user.id]);
 log(`Admin onboarded ${onboarded.data.full_name} as employee`);
 
 const promoted = await call('PUT', `/api/v1/admin/users/${onboarded.data.id}`, { token: director.access_token, body: { ...newcomer, role: 'approver', password: null } });
@@ -150,12 +227,9 @@ const noElevate = await call('PUT', `/api/v1/admin/users/${onboarded.data.id}`, 
 assert.equal(noElevate.status, 403, JSON.stringify(noElevate.data));
 log('Admin cannot create an admin or raise anyone to super admin');
 
-const everyone = await call('GET', '/api/v1/users', { token: director.access_token });
-const superAdmin = everyone.data.items.find((u) => u.role === 'super_admin');
-assert.ok(superAdmin, 'a super admin exists');
-const noTouch = await call('PUT', `/api/v1/admin/users/${superAdmin.id}`, { token: director.access_token, body: { email: superAdmin.email, full_name: superAdmin.full_name, role: 'super_admin', manager_id: null } });
+const noTouch = await call('PUT', `/api/v1/admin/users/${superAdmin.user.id}`, { token: director.access_token, body: { email: superAdmin.user.email, full_name: superAdmin.user.full_name, role: 'super_admin', manager_id: null } });
 assert.equal(noTouch.status, 403, JSON.stringify(noTouch.data));
-const noReset = await call('POST', `/api/v1/admin/users/${superAdmin.id}/reset-password`, { token: director.access_token, body: { new_password: 'Nope12345!' } });
+const noReset = await call('POST', `/api/v1/admin/users/${superAdmin.user.id}/reset-password`, { token: director.access_token, body: { new_password: 'Nope12345!' } });
 assert.equal(noReset.status, 403, JSON.stringify(noReset.data));
 log('Admin cannot edit the super admin or reset their password');
 
@@ -218,17 +292,41 @@ if (forgot.data.delivery === 'email') {
 
 const noPolicy = await call('PUT', '/api/v1/admin/policy', { token: director.access_token, body: [] });
 assert.equal(noPolicy.status, 403, 'policy stays super-admin only');
-const superToken = (await login('admin@snapclaim.local', 'ChangeMe123!')).access_token;
 const madeAdmin = await call('PUT', `/api/v1/admin/users/${onboarded.data.id}`, { token: superToken, body: { ...newcomer, role: 'admin', password: null, is_active: false } });
 assert.equal(madeAdmin.status, 200, JSON.stringify(madeAdmin.data));
 log('Super admin can still hand out admin and deactivate the smoke account');
 
-const xlsx = await call('GET', `/api/v1/months/${period}/export.xlsx`, { token: director.access_token });
-assert.equal(xlsx.status, 200);
-assert.ok(xlsx.data.byteLength > 4000, 'workbook has content');
-const out = join(tmpdir(), `snapclaim-${period}.xlsx`);
-writeFileSync(out, Buffer.from(xlsx.data));
-log(`Excel export ${xlsx.data.byteLength} bytes → ${out}`);
+// Export: one person's month and nobody else's, whatever the claims' status. There is no whole-company workbook.
+const colleague = (await call('POST', '/api/v1/claims/', { token: anita.access_token, body: { title: 'Auto to the client', category_id: meals.id, amount: 120, spent_on: spentOn, submit: true } })).data;
+assert.equal(colleague.claim.status, 'submitted', JSON.stringify(colleague));
+assert.equal((await call('GET', `/api/v1/months/${period}/export.xlsx`, { token: director.access_token })).status, 404, 'the whole-company workbook is gone');
+const exportOf = async (person) => (await call('GET', `/api/v1/months/${period}/export/${person.user.id}`, { token: director.access_token })).data;
+const raviExport = await exportOf(ravi);
+const raviOwn = new Set((await call('GET', `/api/v1/claims/?scope=mine&period=${period}&limit=1000`, { token: ravi.access_token })).data.items.map((c) => c.claim_no));
+assert.ok(raviExport.rows.length > 0 && raviExport.rows.every((r) => raviOwn.has(r.claim_no)), 'every row of the export is the person\'s own claim');
+assert.ok(!raviExport.rows.some((r) => r.claim_no === colleague.claim.claim_no), 'a colleague\'s claim is not in it');
+assert.ok(Math.abs(raviExport.total - raviExport.rows.filter((r) => r.status === 'approved' || r.status === 'cleared').reduce((n, r) => n + r.amount, 0)) < 0.005, 'only approved claims count toward the total');
+const anitaExport = await exportOf(anita);
+const pendingRow = anitaExport.rows.find((r) => r.claim_no === colleague.claim.claim_no);
+assert.equal(pendingRow?.status, 'submitted', 'a claim still awaiting approval is listed, as pending');
+assert.equal(pendingRow.detail, `With ${manager.user.full_name}`);
+assert.ok(anitaExport.pending >= 1 && anitaExport.total < anitaExport.rows.reduce((n, r) => n + r.amount, 0), 'and it is not in the payable total');
+const managerExport = await exportOf(manager);
+assert.ok(!managerExport.rows.some((r) => [claim.claim_no, colleague.claim.claim_no].includes(r.claim_no)), 'an approver\'s export has none of the claims of the people they approve');
+assert.deepEqual(raviExport.files.map((f) => f.kind), ['xlsx', 'pdf']);
+const sizes = [];
+for (const file of [...raviExport.files, ...anitaExport.files]) {
+  const got = await call('GET', file.path, { token: director.access_token });
+  assert.equal(got.status, 200, `${file.name}: ${got.status}`);
+  const magic = Buffer.from(got.data).subarray(0, file.kind === 'pdf' ? 4 : 2).toString('latin1');
+  assert.equal(magic, file.kind === 'pdf' ? '%PDF' : 'PK', `${file.name} is a real ${file.kind}`);
+  assert.ok(file.name.startsWith('Expenses-') && got.headers.get('content-disposition').includes(file.name), 'downloads under its own name');
+  assert.equal((await call('GET', file.path, { token: manager.access_token })).status, 403, 'an approver cannot export');
+  sizes.push(`${file.name} (${Math.round(got.data.byteLength / 1024)} KB)`);
+}
+await call('POST', `/api/v1/claims/${colleague.claim.id}/withdraw`, { token: anita.access_token });
+assert.equal((await call('DELETE', `/api/v1/claims/${colleague.claim.id}`, { token: anita.access_token })).status, 204);
+log(`Export lists only the person's own claims, pending ones included and marked: ${sizes.join(', ')}`);
 
 // Send to accounts: a reviewer reads one person's approved claims as a table, then mails it.
 const accountsPath = `/api/v1/months/${period}/accounts/${ravi.user.id}`;
