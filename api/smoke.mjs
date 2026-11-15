@@ -237,6 +237,17 @@ assert.equal(preview.status, 200, JSON.stringify(preview.data));
 assert.ok(preview.data.rows.some((r) => r.claim_no === claim.claim_no), 'the approved claim is in the table');
 assert.ok(Math.abs(preview.data.total - preview.data.rows.reduce((n, r) => n + r.amount, 0)) < 0.005, 'the total is the sum of the rows');
 assert.ok(preview.data.rows.every((r) => r.status === 'approved' || r.status === 'cleared'), 'only approved claims are listed');
+assert.ok(preview.data.rows.find((r) => r.claim_no === claim.claim_no).receipts >= 1, 'the row says the claim has a receipt');
+// The two files a reviewer can open before sending: the Excel summary and the PDF of claims with receipts.
+assert.deepEqual(preview.data.attachments.map((a) => a.kind), ['xlsx', 'pdf']);
+for (const file of preview.data.attachments) {
+  const got = await call('GET', file.path, { token: director.access_token });
+  assert.equal(got.status, 200, `${file.name}: ${got.status}`);
+  const magic = Buffer.from(got.data).subarray(0, file.kind === 'pdf' ? 4 : 2).toString('latin1');
+  assert.equal(magic, file.kind === 'pdf' ? '%PDF' : 'PK', `${file.name} is a real ${file.kind}`);
+  assert.ok(got.headers.get('content-disposition').includes(file.name), 'downloads under its own name');
+  assert.equal((await call('GET', file.path, { token: manager.access_token })).status, 403, 'an approver cannot open the files');
+}
 const noPreview = await call('GET', accountsPath, { token: manager.access_token });
 assert.equal(noPreview.status, 403, 'an approver cannot send to accounts');
 const reviewed = { expected_count: preview.data.claim_count, expected_total: preview.data.total };
@@ -254,9 +265,12 @@ if (preview.data.mail_ready) {
   assert.ok(mail.Subject.includes(ravi.user.full_name), `subject names the person: ${mail.Subject}`);
   assert.ok(mail.HTML.includes('<table') && mail.HTML.includes(`#${claim.claim_no}`), 'the mail carries the table with the claim in it');
   assert.equal(mail.ReplyTo?.[0]?.Address, director.user.email, 'replies go to whoever sent it');
+  assert.deepEqual(mail.Attachments.map((a) => a.FileName), preview.data.attachments.map((a) => a.name), 'the Excel summary and the receipts PDF are attached');
+  assert.deepEqual(mail.Attachments.map((a) => a.ContentType), ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/pdf']);
+  assert.ok(mail.Attachments.every((a) => a.Size > 2000), 'neither file is empty');
   const row = (await call('GET', `/api/v1/months/${period}`, { token: director.access_token })).data.by_employee.find((e) => e.employee_id === ravi.user.id);
   assert.ok(row.accounts_sent_at, 'the month shows it as sent');
-  log(`Sent ${ravi.user.full_name}'s ${preview.data.claim_count} approved claim(s) to ${sent.data.to} as a table: "${mail.Subject}"`);
+  log(`Sent ${ravi.user.full_name}'s ${preview.data.claim_count} approved claim(s) to ${sent.data.to} as a table, with ${mail.Attachments.map((a) => `${a.FileName} (${Math.round(a.Size / 1024)} KB)`).join(' and ')}: "${mail.Subject}"`);
 } else {
   assert.ok(['mail_off', 'accounts_email_missing'].includes(stale.data.error.code), 'without mail or an accounts address, sending says so');
   log('Send to accounts previews the table and refuses to send without mail set up');

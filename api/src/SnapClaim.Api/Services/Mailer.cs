@@ -57,9 +57,13 @@ public sealed class Mailer(SnapClaimOptions options, ILogger<Mailer> log)
         return await Send(to, name, "Reset your SnapClaim password", text, html);
     }
 
-    /// <summary>Sends one message, plain text with an HTML alternative. False (and a log line) when the server refuses it.</summary>
-    public async Task<bool> Send(string to, string name, string subject, string text, string html, MailAddress? replyTo = null)
+    /// <summary>A file that travels with a message.</summary>
+    public sealed record MailFile(string Name, string ContentType, byte[] Bytes);
+
+    /// <summary>Sends one message, plain text with an HTML alternative, and any files. False (and a log line) when the server refuses it.</summary>
+    public async Task<bool> Send(string to, string name, string subject, string text, string html, MailAddress? replyTo = null, IReadOnlyList<MailFile>? files = null)
     {
+        var streams = new List<MemoryStream>();
         try
         {
             using var message = new MailMessage
@@ -74,16 +78,28 @@ public sealed class Mailer(SnapClaimOptions options, ILogger<Mailer> log)
             message.To.Add(new MailAddress(to, name));
             if (replyTo is not null) message.ReplyToList.Add(replyTo);
             message.AlternateViews.Add(AlternateView.CreateAlternateViewFromString(html, Encoding.UTF8, "text/html"));
+            foreach (var file in files ?? [])
+            {
+                var stream = new MemoryStream(file.Bytes, writable: false);
+                streams.Add(stream);
+                message.Attachments.Add(new Attachment(stream, file.Name, file.ContentType));
+            }
             using var smtp = new SmtpClient(options.SmtpHost, options.SmtpPort) { EnableSsl = options.SmtpTls, Timeout = 20_000 };
             if (options.SmtpUser.Length > 0) smtp.Credentials = new NetworkCredential(options.SmtpUser, options.SmtpPassword);
-            await smtp.SendMailAsync(message);
-            log.LogInformation("Sent \"{Subject}\" to {To}", subject, to);
+            // Files can take a while to upload; give up after three minutes rather than hang the request.
+            using var patience = new CancellationTokenSource(TimeSpan.FromMinutes(files is { Count: > 0 } ? 3 : 1));
+            await smtp.SendMailAsync(message, patience.Token);
+            log.LogInformation("Sent \"{Subject}\" to {To} with {Files} file(s), {Bytes} bytes", subject, to, files?.Count ?? 0, files?.Sum(f => (long)f.Bytes.Length) ?? 0);
             return true;
         }
         catch (Exception ex)
         {
             log.LogError(ex, "Could not send \"{Subject}\" to {To} through {Host}:{Port}", subject, to, options.SmtpHost, options.SmtpPort);
             return false;
+        }
+        finally
+        {
+            foreach (var stream in streams) stream.Dispose();
         }
     }
 }

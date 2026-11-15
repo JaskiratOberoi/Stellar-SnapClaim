@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "id": "2026-11-15-accounts-files",
+      "date": "2026-11-15",
+      "title": "Receipts go to accounts too",
+      "items": [
+        "Send to accounts now attaches an Excel summary and a PDF of every claim with its receipt.",
+        "Download either file from the review screen to check it before you send.",
+        "Claims with no receipt are pointed out before sending."
+      ]
+    },
+    {
       "id": "2026-11-14-accounts",
       "date": "2026-11-14",
       "title": "Send to accounts",

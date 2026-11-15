@@ -24,6 +24,7 @@ builder.Services.AddHttpClient<ReceiptExtractor>(c => c.Timeout = TimeSpan.FromS
 builder.Services.AddSingleton<ExcelExporter>();
 builder.Services.AddSingleton<Mailer>();
 builder.Services.AddSingleton<AccountsSummary>();
+builder.Services.AddSingleton<AccountsFiles>();
 builder.Services.AddMemoryCache();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddOpenApi("v1");

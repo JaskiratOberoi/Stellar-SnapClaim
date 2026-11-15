@@ -174,7 +174,8 @@ export async function downloadFile(path: string, fileName: string): Promise<void
   if (target.exists) target.delete();
   const sep = path.includes('?') ? '&' : '?';
   const file = await File.downloadFileAsync(`${API_URL}${path}${sep}access_token=${encodeURIComponent(accessToken() ?? '')}`, target);
-  await Sharing.shareAsync(file.uri, { mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', dialogTitle: fileName });
+  const mimeType = fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  await Sharing.shareAsync(file.uri, { mimeType, dialogTitle: fileName });
 }
 
 /** URL for an <Image>; the token rides in the query because images cannot send headers. */

@@ -175,7 +175,9 @@ export type AccountsSummary = {
   subject: string;
   employee: { id: string; full_name: string; employee_code: string | null; department: string | null; manager_name: string | null };
   currency: string;
-  rows: { claim_no: number; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; amount: number; approved_by: string | null }[];
+  rows: { claim_no: number; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; amount: number; approved_by: string | null; receipts: number }[];
+  /** The files that go with the mail; each path can be downloaded to look at first. */
+  attachments: { kind: 'xlsx' | 'pdf'; name: string; path: string }[];
   claim_count: number;
   total: number;
   pending: number;

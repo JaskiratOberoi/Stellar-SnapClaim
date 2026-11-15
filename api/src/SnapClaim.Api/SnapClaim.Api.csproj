@@ -15,6 +15,15 @@
     <PackageReference Include="Npgsql" Version="9.0.3" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="9.0.4" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="9.0.4" />
+    <!-- Keep PDFsharp on 6.2.x: it is the last MIT release. From 6.5 the package is AGPL and refuses to run without a licence. -->
+    <PackageReference Include="PDFsharp" Version="6.2.4" />
+    <PackageReference Include="SkiaSharp" Version="4.156.1" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="4.156.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The PDF sent to accounts sets its own type: the runtime image carries no fonts. -->
+    <EmbeddedResource Include="Fonts/*.ttf" />
   </ItemGroup>
 
 </Project>

@@ -24,6 +24,7 @@ public sealed class AccountsSummary(SnapClaimOptions options)
 
     public sealed class Line
     {
+        public Guid Id { get; set; }
         public long ClaimNo { get; set; }
         public DateOnly SpentOn { get; set; }
         public string Title { get; set; } = "";
@@ -32,6 +33,10 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         public string Status { get; set; } = "";
         public decimal Amount { get; set; }
         public string? ApprovedBy { get; set; }
+        public decimal TaxAmount { get; set; }
+        public string? Notes { get; set; }
+        public DateTime? DecidedAt { get; set; }
+        public int ReceiptCount { get; set; }
     }
 
     public sealed class Dispatch
@@ -74,8 +79,9 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         var company = await conn.QuerySingleAsync<(string name, string currency, string timezone)>(
             "SELECT name, currency::text, timezone FROM company WHERE id = @companyId", args);
         var lines = (await conn.QueryAsync<Line>("""
-            SELECT c.claim_no, c.spent_on, c.title, c.vendor, coalesce(k.name, 'Uncategorised') AS category,
-                   c.status::text AS status, c.amount, d.full_name AS approved_by
+            SELECT c.id, c.claim_no, c.spent_on, c.title, c.vendor, coalesce(k.name, 'Uncategorised') AS category,
+                   c.status::text AS status, c.amount, d.full_name AS approved_by, c.tax_amount, c.notes, c.decided_at,
+                   (SELECT count(*) FROM receipt r WHERE r.claim_id = c.id)::int AS receipt_count
             FROM claim c LEFT JOIN category k ON k.id = c.category_id LEFT JOIN app_user d ON d.id = c.decided_by
             WHERE c.company_id = @companyId AND c.employee_id = @employeeId AND c.period = @period AND c.status IN ('approved', 'cleared')
             ORDER BY c.spent_on, c.claim_no
@@ -103,8 +109,9 @@ public sealed class AccountsSummary(SnapClaimOptions options)
     public static string Subject(Summary s) => $"Expense claims for {s.Employee.FullName}, {MonthName(s.Period)}: {Money(s.Total, s.Currency)}";
 
     /// <summary>The message itself: a plain-text version and the HTML table most mail programs show.</summary>
-    public Mail Compose(Summary s, string senderName, string? note)
+    public Mail Compose(Summary s, string senderName, string? note, bool withFiles = false)
     {
+        const string attached = "Attached: this table as an Excel sheet, and a PDF with each claim on its own page, its receipt below the details.";
         var month = MonthName(s.Period);
         var total = Money(s.Total, s.Currency);
         var count = s.Lines.Count == 1 ? "1 claim" : $"{s.Lines.Count} claims";
@@ -135,6 +142,7 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         }
         t.AppendLine($"Total | {count} | {total}");
         if (leftOut is not null) t.AppendLine().AppendLine(leftOut);
+        if (withFiles) t.AppendLine().AppendLine(attached);
         t.AppendLine();
         t.AppendLine($"Sent by {senderName} from SnapClaim ({s.Company}) on {sentOn}. Reply to this message to reach them.");
 
@@ -196,8 +204,9 @@ public sealed class AccountsSummary(SnapClaimOptions options)
                   <tr><td style="padding:24px 32px 32px;">
             """);
         if (leftOut is not null) h.Append($"""<p style="margin:0 0 12px;font-size:14px;line-height:20px;color:#8A5A06;">{E(leftOut)}</p>""");
+        if (withFiles) h.Append($"""<p style="margin:0 0 12px;font-size:14px;line-height:20px;">{E(attached)}</p>""");
         h.Append($"""
-                    <p style="margin:0;font-size:13px;line-height:20px;color:#6B675F;">Sent by {E(senderName)} from SnapClaim ({E(s.Company)}) on {E(sentOn)}. Every claim above was approved in SnapClaim, where its receipts are kept. Reply to this message to reach {E(senderName.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "them")}.</p>
+                    <p style="margin:0;font-size:13px;line-height:20px;color:#6B675F;">Sent by {E(senderName)} from SnapClaim ({E(s.Company)}) on {E(sentOn)}. Every claim above was approved in SnapClaim. Reply to this message to reach {E(senderName.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "them")}.</p>
             """);
         if (options.PublicUrl.Length > 0)
             h.Append($"""<p style="margin:12px 0 0;font-size:13px;line-height:20px;"><a href="{E(options.PublicUrl)}" style="color:#5C7563;">Open SnapClaim</a></p>""");
@@ -216,12 +225,14 @@ public sealed class AccountsSummary(SnapClaimOptions options)
     public static string MonthName(string period)
         => new DateOnly(int.Parse(period[..4], CultureInfo.InvariantCulture), int.Parse(period[5..], CultureInfo.InvariantCulture), 1).ToString("MMMM yyyy", CultureInfo.InvariantCulture);
 
-    private static string Day(DateOnly d) => d.ToString("d MMM yyyy", CultureInfo.InvariantCulture);
+    public static string Day(DateOnly d) => d.ToString("d MMM yyyy", CultureInfo.InvariantCulture);
 
-    private static DateTime LocalNow(string timezone)
+    public static DateTime LocalNow(string timezone) => Local(DateTime.UtcNow, timezone);
+
+    public static DateTime Local(DateTime utc, string timezone)
     {
-        try { return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TimeZoneInfo.FindSystemTimeZoneById(timezone)); }
-        catch { return DateTime.UtcNow; }
+        try { return TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), TimeZoneInfo.FindSystemTimeZoneById(timezone)); }
+        catch { return utc; }
     }
 
     /// <summary>

@@ -1,7 +1,7 @@
 import { router, useLocalSearchParams } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
 import { useState, type ComponentProps, type ReactNode } from 'react';
-import { StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
 
 import { Button } from '@/components/button';
 import { Field } from '@/components/field';
@@ -14,14 +14,16 @@ import { CheckDraw } from '@/motion/check-draw';
 import { Presence } from '@/motion/presence';
 import { Reveal } from '@/motion/reveal';
 import { Sheet } from '@/motion/sheet';
-import { api, ApiError, describeError } from '@/services/api';
+import { api, ApiError, describeError, downloadFile } from '@/services/api';
 import { currentPeriod, formatDateTime, formatDay, formatMoneyExact, formatMonth, pluralise } from '@/services/format';
 import type { AccountsSummary } from '@/services/types';
 
 /**
  * Send to accounts: one person's approved claims for a month, laid out as the
- * table accounts will receive. The reviewer reads it, adds a note if they
- * like, and sends; nothing is mailed until they do.
+ * table accounts will receive, with the two files that go with it: the table
+ * as an Excel sheet, and a PDF of every claim with its receipt. The reviewer
+ * reads it, opens the files if they like, adds a note, and sends; nothing is
+ * mailed until they do.
  */
 export default function SendToAccountsScreen() {
   const theme = useTheme();
@@ -34,6 +36,7 @@ export default function SendToAccountsScreen() {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [sent, setSent] = useState<{ to: string } | null>(null);
+  const [opening, setOpening] = useState<string | null>(null);
 
   const money = (n: number) => formatMoneyExact(n, data?.currency);
   const month = formatMonth(period);
@@ -54,7 +57,20 @@ export default function SendToAccountsScreen() {
     }
   };
 
+  const open = async (file: AccountsSummary['attachments'][number]) => {
+    setOpening(file.kind);
+    setProblem(null);
+    try {
+      await downloadFile(file.path, file.name);
+    } catch (err) {
+      setProblem(describeError(err));
+    } finally {
+      setOpening(null);
+    }
+  };
+
   const last = data?.last_sent ?? null;
+  const bare = data ? data.rows.filter((r) => r.receipts === 0).length : 0;
   const unchanged = last !== null && data !== null && last.claim_count === data.claim_count && Math.abs(last.total_amount - data.total) < 0.005;
 
   return (
@@ -73,7 +89,7 @@ export default function SendToAccountsScreen() {
             </Reveal>
             <Reveal delay={600} y={8}>
               <ThemedText themeColor="textSecondary" style={styles.centre}>
-                {`${data.employee.full_name}'s ${pluralise(data.claim_count, 'approved claim')} for ${month}, ${money(data.total)} in all, went to ${sent.to}. If accounts reply, the reply comes to you.`}
+                {`${data.employee.full_name}'s ${pluralise(data.claim_count, 'approved claim')} for ${month}, ${money(data.total)} in all, went to ${sent.to}, with the Excel sheet and the receipts PDF attached. If accounts reply, the reply comes to you.`}
               </ThemedText>
             </Reveal>
             <Reveal delay={700} y={8}>
@@ -134,7 +150,7 @@ export default function SendToAccountsScreen() {
                     <View role="cell" style={styles.colClaim}>
                       <ThemedText type="small">{r.title}</ThemedText>
                       <ThemedText type="caption" themeColor="textMuted">
-                        {[`#${r.claim_no}`, wide ? null : r.category, r.vendor].filter(Boolean).join(' · ')}
+                        {[`#${r.claim_no}`, wide ? null : r.category, r.vendor, r.receipts === 0 ? 'No receipt' : null].filter(Boolean).join(' · ')}
                       </ThemedText>
                     </View>
                     {wide ? (
@@ -158,9 +174,38 @@ export default function SendToAccountsScreen() {
               </Card>
             )}
 
+            {data.rows.length > 0 ? (
+              <Card style={styles.files}>
+                <ThemedText type="caption" themeColor="textSecondary" style={styles.filesTitle}>
+                  Attached to the mail
+                </ThemedText>
+                {data.attachments.map((file) => (
+                  <View key={file.kind} style={[styles.file, { borderTopColor: theme.border }]}>
+                    <SymbolView
+                      name={file.kind === 'xlsx' ? { ios: 'tablecells', android: 'table_chart', web: 'table_chart' } : { ios: 'doc.richtext', android: 'picture_as_pdf', web: 'picture_as_pdf' }}
+                      size={20}
+                      tintColor={theme.textSecondary}
+                    />
+                    <View style={styles.fileText}>
+                      <ThemedText type="small">{file.kind === 'xlsx' ? 'Excel summary' : 'Claims with receipts, PDF'}</ThemedText>
+                      <ThemedText type="caption" themeColor="textMuted">
+                        {file.kind === 'xlsx' ? 'Date, expense, type, amount, and whether a receipt is attached.' : 'One page for each receipt: the claim on top, the receipt below it.'}
+                      </ThemedText>
+                    </View>
+                    <Button title={Platform.OS === 'web' ? 'Download' : 'Open'} variant="secondary" compact loading={opening === file.kind} disabled={opening !== null && opening !== file.kind} onPress={() => open(file)} />
+                  </View>
+                ))}
+              </Card>
+            ) : null}
+
+            {bare > 0 ? (
+              <Aside tone="warning" icon={{ ios: 'doc.questionmark', android: 'receipt_long', web: 'receipt_long' }}>
+                {pluralise(bare, 'claim')} {bare === 1 ? 'has' : 'have'} no receipt. The Excel sheet marks {bare === 1 ? 'it' : 'them'} N and the PDF says so on {bare === 1 ? 'its page' : 'their pages'}.
+              </Aside>
+            ) : null}
             {data.pending > 0 && data.rows.length > 0 ? (
               <Aside tone="warning" icon={{ ios: 'clock', android: 'schedule', web: 'schedule' }}>
-                {pluralise(data.pending, 'claim')} still awaiting approval ({money(data.pending_amount)}) {data.pending === 1 ? 'is' : 'are'} not in this table. The mail says so.
+                {pluralise(data.pending, 'claim')} still awaiting approval ({money(data.pending_amount)}) {data.pending === 1 ? 'is' : 'are'} not in this table or the files. The mail says so.
               </Aside>
             ) : null}
             {last ? (
@@ -233,6 +278,10 @@ const styles = StyleSheet.create({
   totalRow: { flexDirection: 'row', alignItems: 'baseline', gap: Spacing.two, paddingHorizontal: Spacing.three, paddingVertical: Spacing.three, borderTopWidth: 1 },
   totalLabel: { flex: 1 },
   total: { fontFamily: Fonts.serif, fontSize: 22, lineHeight: 28 },
+  files: { padding: 0, gap: 0, overflow: 'hidden' },
+  filesTitle: { fontWeight: 600, paddingHorizontal: Spacing.three, paddingVertical: Spacing.two },
+  file: { flexDirection: 'row', alignItems: 'center', gap: Spacing.three, paddingHorizontal: Spacing.three, paddingVertical: Spacing.two + Spacing.half, borderTopWidth: StyleSheet.hairlineWidth },
+  fileText: { flex: 1, gap: Spacing.half },
   aside: { flexDirection: 'row', gap: Spacing.two, marginHorizontal: Spacing.three, padding: Spacing.three, borderRadius: Radius.small },
   asideIcon: { marginTop: 2 },
   asideText: { flex: 1 },

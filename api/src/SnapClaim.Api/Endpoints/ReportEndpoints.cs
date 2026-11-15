@@ -123,7 +123,13 @@ public static partial class ReportEndpoints
                 subject = AccountsSummary.Subject(s),
                 employee = new { id = s.Employee.Id, full_name = s.Employee.FullName, employee_code = s.Employee.EmployeeCode, department = s.Employee.Department, manager_name = s.Employee.ManagerName },
                 currency = s.Currency,
-                rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, amount = l.Amount, approved_by = l.ApprovedBy }),
+                rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, amount = l.Amount, approved_by = l.ApprovedBy, receipts = l.ReceiptCount }),
+                // What will travel with the mail; each can be opened from the review screen first.
+                attachments = new object[]
+                {
+                    new { kind = "xlsx", name = AccountsFiles.XlsxName(s), path = $"/api/v1/months/{period}/accounts/{employeeId}/summary.xlsx" },
+                    new { kind = "pdf", name = AccountsFiles.PdfName(s), path = $"/api/v1/months/{period}/accounts/{employeeId}/receipts.pdf" },
+                },
                 claim_count = s.Lines.Count,
                 total = s.Total,
                 pending = s.Pending,
@@ -133,8 +139,27 @@ public static partial class ReportEndpoints
             });
         });
 
+        // The two files as they would be attached, so the reviewer can open them before sending.
+        g.MapGet("/{period}/accounts/{employeeId:guid}/summary.xlsx", async (string period, Guid employeeId, HttpContext http, Db db, AccountsSummary summaries, AccountsFiles files) =>
+        {
+            var me = Current.From(http.User);
+            CheckPeriod(period);
+            await using var conn = await db.Open();
+            var s = await summaries.Load(conn, me.CompanyId, employeeId, period) ?? throw ApiException.NotFound("Employee");
+            return Results.File(files.Workbook(s, me.Name), AccountsFiles.XlsxType, AccountsFiles.XlsxName(s));
+        });
+
+        g.MapGet("/{period}/accounts/{employeeId:guid}/receipts.pdf", async (string period, Guid employeeId, HttpContext http, Db db, AccountsSummary summaries, AccountsFiles files) =>
+        {
+            var me = Current.From(http.User);
+            CheckPeriod(period);
+            await using var conn = await db.Open();
+            var s = await summaries.Load(conn, me.CompanyId, employeeId, period) ?? throw ApiException.NotFound("Employee");
+            return Results.File(await files.Pdf(conn, s, me.Name), AccountsFiles.PdfType, AccountsFiles.PdfName(s));
+        });
+
         // Step two: mail it. The caller says what they reviewed (count and total); if the claims moved since, nothing is sent.
-        g.MapPost("/{period}/accounts/{employeeId:guid}", async (string period, Guid employeeId, SendRequest? req, HttpContext http, Db db, AccountsSummary summaries, Mailer mailer, SnapClaimOptions options) =>
+        g.MapPost("/{period}/accounts/{employeeId:guid}", async (string period, Guid employeeId, SendRequest? req, HttpContext http, Db db, AccountsSummary summaries, AccountsFiles files, Mailer mailer, SnapClaimOptions options) =>
         {
             var me = Current.From(http.User);
             CheckPeriod(period);
@@ -152,8 +177,12 @@ public static partial class ReportEndpoints
             var sender = await conn.QuerySingleAsync<(string email, string full_name)>("SELECT email::text, full_name FROM app_user WHERE id = @id", new { id = me.UserId });
             MailAddress? replyTo = null;
             try { replyTo = new MailAddress(sender.email, sender.full_name); } catch (FormatException) { }
-            var mail = summaries.Compose(s, sender.full_name, note);
-            if (!await mailer.Send(options.AccountsEmail, "Accounts", mail.Subject, mail.Text, mail.Html, replyTo))
+            var built = await files.Build(conn, s, sender.full_name);
+            if (built.Xlsx.Length + built.Pdf.Length > AccountsFiles.MailLimitBytes)
+                throw ApiException.Conflict("too_large", "The receipts for this month are too large to fit in one email. Download the PDF from this screen and share it with accounts another way.");
+            var mail = summaries.Compose(s, sender.full_name, note, withFiles: true);
+            Mailer.MailFile[] attach = [new(built.XlsxName, AccountsFiles.XlsxType, built.Xlsx), new(built.PdfName, AccountsFiles.PdfType, built.Pdf)];
+            if (!await mailer.Send(options.AccountsEmail, "Accounts", mail.Subject, mail.Text, mail.Html, replyTo, attach))
                 throw new ApiException(502, "mail_failed", "The mail server did not accept the message, so nothing was sent. Try again in a minute.");
 
             var sentAt = await conn.ExecuteScalarAsync<DateTime>("""
@@ -162,8 +191,8 @@ public static partial class ReportEndpoints
                 """, new { companyId = me.CompanyId, employeeId, period, userId = me.UserId, to = options.AccountsEmail, count = s.Lines.Count, total = s.Total, note });
             await Audit.Log(conn, null, http, me, "accounts.send", "user", employeeId,
                 $"Sent {s.Employee.FullName}'s {period} claims to accounts ({s.Lines.Count} claim(s), {AccountsSummary.Money(s.Total, s.Currency)})",
-                new { period, to = options.AccountsEmail, claims = s.Lines.Count, total = s.Total, note });
-            return Results.Ok(new { ok = true, to = options.AccountsEmail, sent_at = sentAt, claim_count = s.Lines.Count, total = s.Total });
+                new { period, to = options.AccountsEmail, claims = s.Lines.Count, total = s.Total, note, xlsx_bytes = built.Xlsx.Length, pdf_bytes = built.Pdf.Length });
+            return Results.Ok(new { ok = true, to = options.AccountsEmail, sent_at = sentAt, claim_count = s.Lines.Count, total = s.Total, attachments = new[] { built.XlsxName, built.PdfName } });
         });
 
         // Director's approval of the month: every approved claim becomes cleared. Idempotent; pending claims are left alone and reported.
