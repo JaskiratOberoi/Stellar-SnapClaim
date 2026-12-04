@@ -1,6 +1,18 @@
 {
   "releases": [
     {
+      "id": "2026-12-04-receipt-reading",
+      "version": "1.9",
+      "date": "2026-12-04",
+      "title": "Receipts read much better",
+      "items": [
+        "A stronger reader fills in the vendor, date, total, tax and bill number far more reliably.",
+        "The items on the bill come through with their quantities and prices.",
+        "It finds the receipt in the photo, so a notepad or menu beside it is ignored, and photos taken sideways or upside down are fine.",
+        "A payment screenshot from your bank or UPI app is read too, with who was paid."
+      ]
+    },
+    {
       "id": "2026-12-04-version",
       "version": "1.8",
       "date": "2026-12-04",

@@ -38,7 +38,7 @@ services:
     ports:
       - "127.0.0.1:${SNAPCLAIM_API_PORT:-3170}:8080"
 
-  # Receipt OCR on the box (RapidOCR, CPU): free, no keys, reachable only from the API.
+  # Receipt OCR on the box (PaddleOCR's PP-OCRv6 models on the CPU): free, no keys, reachable only from the API.
   snapclaim-ocr:
     build:
       context: ../ocr

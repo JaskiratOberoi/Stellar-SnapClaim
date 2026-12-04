@@ -5,8 +5,9 @@ namespace SnapClaim.Api.Services;
 
 /// <summary>
 /// Snap &amp; Extract, on the box and for free: the receipt goes to the OCR
-/// sidecar (RapidOCR, the ONNX build of PaddleOCR's models), which returns the
-/// printed lines; <see cref="ReceiptParser"/> then reads vendor, date, totals,
+/// sidecar (PaddleOCR's PP-OCRv6 models, run on the CPU), which finds the
+/// receipt in the photo and returns its printed rows; <see cref="ReceiptParser"/>
+/// then reads vendor, date, totals,
 /// tax, currency, invoice number and a suggested category out of them. No keys,
 /// no outside calls. With no OCR URL configured, extraction is skipped and the
 /// form is filled by hand.
@@ -14,14 +15,15 @@ namespace SnapClaim.Api.Services;
 public sealed class ReceiptExtractor(SnapClaimOptions options, HttpClient http, ILogger<ReceiptExtractor> log)
 {
     public bool Enabled => !string.IsNullOrWhiteSpace(options.OcrUrl);
-    public string Model => "rapidocr";
+    public string Model => "pp-ocrv6";
 
     public static readonly string[] ImageTypes = ["image/jpeg", "image/png", "image/webp", "image/gif"];
     public static bool Supports(string contentType) => ImageTypes.Contains(contentType) || contentType == "application/pdf";
 
     public sealed record Result(JsonElement? Extraction, string? Error);
 
-    public sealed record OcrLine(string Text, double Score, double[][] Box);
+    /// <summary>One printed row. Size is how tall its letters are; Box is upright, so a tilted row's box is taller than its print.</summary>
+    public sealed record OcrLine(string Text, double Score, double[][] Box, double? Size = null);
     private sealed record OcrResponse(int Width, int Height, List<OcrLine> Lines);
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
