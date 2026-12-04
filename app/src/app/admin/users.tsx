@@ -2,9 +2,11 @@ import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
 import { StyleSheet, Switch, View } from 'react-native';
 
+import { AllowanceDays } from '@/components/allowance-days';
 import { Button } from '@/components/button';
 import { Chip } from '@/components/chip';
 import { Field, FieldGroup } from '@/components/field';
+import { OrderList } from '@/components/order-list';
 import { Card, EmptyNote, ErrorNote, Loading, Screen, SectionTitle } from '@/components/screen';
 import { ThemedText } from '@/components/themed-text';
 import { Spacing, Tones, type ToneName } from '@/constants/theme';
@@ -14,7 +16,7 @@ import { useTheme } from '@/hooks/use-theme';
 import { Presence } from '@/motion/presence';
 import { Tap } from '@/motion/tap';
 import { api, describeError } from '@/services/api';
-import { approversPhrase, formatDateTime } from '@/services/format';
+import { approversPhrase, formatDate, formatDateTime, formatMoney, parseIsoDate, todayIso, toIso } from '@/services/format';
 import type { Role, User } from '@/services/types';
 
 const ROLES: { value: Role; label: string; tone: ToneName }[] = [
@@ -27,7 +29,20 @@ const roleOf = (role: Role) => ROLES.find((r) => r.value === role) ?? ROLES[0];
 const SENIOR: Role[] = ['admin', 'super_admin'];
 
 /** approver_ids: who approves this person's claims, in the order they do it. */
-type Form = { email: string; full_name: string; role: Role; approver_ids: string[]; employee_code: string; department: string; password: string; is_active: boolean };
+type Form = {
+  email: string;
+  full_name: string;
+  role: Role;
+  approver_ids: string[];
+  employee_code: string;
+  department: string;
+  password: string;
+  is_active: boolean;
+  /** The daily allowance as typed (empty for none), whether Sundays are paid, and the first day it applies to. */
+  daily_allowance: string;
+  da_sundays: boolean;
+  da_from: string;
+};
 const MOST_APPROVERS = 5;
 /** A temporary password that reads aloud cleanly: no 0/O or 1/l. It is meant to be changed on first sign-in. */
 function temporaryPassword(): string {
@@ -38,18 +53,23 @@ function temporaryPassword(): string {
   return Array.from(pick, (n) => alphabet[n % alphabet.length]).join('');
 }
 
-const blank: Form = { email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true };
+/** A date as people here type it: DD/MM/YYYY. */
+const dmy = (iso: string) => iso.split('-').reverse().join('/');
+
+const blank = (): Form => ({ email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true, daily_allowance: '', da_sundays: false, da_from: dmy(todayIso()) });
 
 export default function UsersScreen() {
   const theme = useTheme();
-  const { user: me, can } = useSession();
+  const { user: me, company, can } = useSession();
   // Admins onboard employees and approvers; only a super admin hands out or touches the senior roles.
   const seniorRoles = can('users.admins');
   const roles = seniorRoles ? ROLES : ROLES.filter((r) => !SENIOR.includes(r.value));
   const mayEdit = (u: User) => seniorRoles || !SENIOR.includes(u.role);
-  const { data, error, loading, reload } = useRequest(() => api<{ items: User[] }>('/api/v1/users?include_inactive=true'), []);
+  const { data, error, loading, reload } = useRequest(() => api<{ items: User[] }>('/api/v1/users?includeInactive=true'), []);
   const [editing, setEditing] = useState<User | 'new' | null>(null);
   const [form, setForm] = useState<Form>(blank);
+  // Once someone types a start date for the allowance, changing the amount or the Sunday rule no longer moves it to today.
+  const [fromTyped, setFromTyped] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [reveal, setReveal] = useState(false);
@@ -62,23 +82,53 @@ export default function UsersScreen() {
     setEditing(u);
     setNotice(null);
     setReveal(false);
+    setFromTyped(false);
     setForm(
       u === 'new'
-        ? blank
-        : { email: u.email, full_name: u.full_name, role: u.role, approver_ids: (u.approvers ?? []).map((a) => a.id), employee_code: u.employee_code ?? '', department: u.department ?? '', password: '', is_active: u.is_active },
+        ? blank()
+        : {
+            email: u.email,
+            full_name: u.full_name,
+            role: u.role,
+            approver_ids: (u.approvers ?? []).map((a) => a.id),
+            employee_code: u.employee_code ?? '',
+            department: u.department ?? '',
+            password: '',
+            is_active: u.is_active,
+            daily_allowance: u.daily_allowance ? String(u.daily_allowance) : '',
+            da_sundays: u.da_sundays ?? false,
+            da_from: dmy(u.da_from ?? todayIso()),
+          },
     );
   };
 
-  // Tapping a person adds them as the next level; tapping again takes them out and the rest close up.
-  const toggleApprover = (id: string) =>
-    setForm((f) => ({ ...f, approver_ids: f.approver_ids.includes(id) ? f.approver_ids.filter((x) => x !== id) : f.approver_ids.length >= MOST_APPROVERS ? f.approver_ids : [...f.approver_ids, id] }));
-  const chainNames = form.approver_ids.map((id) => users.find((u) => u.id === id)?.full_name ?? 'Someone');
+  // The order of approvers: add a person at the end, take one out, or drag the list into a new order.
+  const addApprover = (id: string) => setForm((f) => (f.approver_ids.includes(id) || f.approver_ids.length >= MOST_APPROVERS ? f : { ...f, approver_ids: [...f.approver_ids, id] }));
+  const removeApprover = (id: string) => setForm((f) => ({ ...f, approver_ids: f.approver_ids.filter((x) => x !== id) }));
+  const chain = form.approver_ids.map((id) => ({ id, label: users.find((u) => u.id === id)?.full_name ?? 'Someone' }));
+  const chainNames = chain.map((c) => c.label);
+
+  // The daily allowance. A change of amount or of the Sunday rule applies from today, unless a start date has been typed.
+  const allowance = Number(form.daily_allowance.replace(/,/g, '')) || 0;
+  const allowanceBad = form.daily_allowance.trim() !== '' && !/^\d+(\.\d{1,2})?$/.test(form.daily_allowance.replace(/,/g, '').trim());
+  const fromDate = parseIsoDate(form.da_from);
+  const fromBad = allowance > 0 && !fromDate;
+  const symbol = company?.currency === 'INR' || !company ? '₹' : `${company.currency} `;
+  const setAllowance = (changes: Partial<Form>) => setForm((f) => ({ ...f, ...changes, da_from: fromTyped ? f.da_from : dmy(todayIso()) }));
 
   const save = async () => {
     setBusy(true);
     setNotice(null);
     try {
-      const body = { ...form, manager_id: form.approver_ids[0] ?? null, employee_code: form.employee_code || null, department: form.department || null, password: form.password || null };
+      const body = {
+        ...form,
+        manager_id: form.approver_ids[0] ?? null,
+        employee_code: form.employee_code || null,
+        department: form.department || null,
+        password: form.password || null,
+        daily_allowance: allowance,
+        da_from: allowance > 0 && fromDate ? toIso(fromDate) : null,
+      };
       if (editing === 'new') await api('/api/v1/admin/users', { body });
       else if (editing) {
         await api(`/api/v1/admin/users/${editing.id}`, { method: 'PUT', body });
@@ -130,21 +180,63 @@ export default function UsersScreen() {
                 <ThemedText type="label" themeColor="textMuted">
                   Approvers, in order
                 </ThemedText>
-                <View style={styles.chips}>
-                  {approvers
-                    .filter((a) => editing === 'new' || a.id !== editing.id)
-                    .map((a) => {
-                      const level = form.approver_ids.indexOf(a.id) + 1;
-                      return <Chip key={a.id} label={level ? `${level} · ${a.full_name}` : a.full_name} selected={level > 0} onPress={() => toggleApprover(a.id)} />;
-                    })}
-                </View>
+                {chain.length > 0 ? <OrderList items={chain} onReorder={(ids) => setForm((f) => ({ ...f, approver_ids: ids }))} onRemove={removeApprover} /> : null}
+                {chain.length < MOST_APPROVERS ? (
+                  <View style={styles.chips}>
+                    {approvers
+                      .filter((a) => (editing === 'new' || a.id !== editing.id) && !form.approver_ids.includes(a.id))
+                      .map((a) => (
+                        <Chip key={a.id} label={a.full_name} icon={{ ios: 'plus', android: 'add', web: 'add' }} onPress={() => addApprover(a.id)} />
+                      ))}
+                  </View>
+                ) : null}
                 <ThemedText type="small" themeColor="textSecondary">
                   {chainNames.length === 0
-                    ? 'Nobody yet. Tap people in the order they should approve; tap again to take one out.'
+                    ? 'Nobody yet. Tap a person to add them as an approver.'
                     : chainNames.length === 1
                       ? `${chainNames[0]} approves their claims. Tap someone else to add a second level.`
-                      : `${chainNames.join(', then ')}. A claim is approved once ${chainNames.length === 2 ? 'both' : `all ${chainNames.length}`} have approved it, in this order.`}
+                      : `Drag by the grip to change the order. A claim is approved once ${chainNames.length === 2 ? 'both' : `all ${chainNames.length}`} have approved it, top to bottom.`}
                 </ThemedText>
+
+                <ThemedText type="label" themeColor="textMuted">
+                  Daily allowance
+                </ThemedText>
+                <FieldGroup>
+                  <Field
+                    label="Amount per day"
+                    prefix={symbol}
+                    value={form.daily_allowance}
+                    onChangeText={(v) => setAllowance({ daily_allowance: v })}
+                    placeholder="None"
+                    keyboardType="decimal-pad"
+                    error={allowanceBad ? 'Use a number, like 300' : null}
+                  />
+                  {allowance > 0 ? (
+                    <Field
+                      label="Starts on"
+                      value={form.da_from}
+                      onChangeText={(v) => {
+                        setFromTyped(true);
+                        setForm((f) => ({ ...f, da_from: v }));
+                      }}
+                      placeholder="DD/MM/YYYY"
+                      keyboardType="numbers-and-punctuation"
+                      error={fromBad ? 'Use DD/MM/YYYY' : null}
+                    />
+                  ) : null}
+                </FieldGroup>
+                {allowance > 0 ? (
+                  <View style={styles.switchRow}>
+                    <ThemedText>Paid on Sundays too</ThemedText>
+                    <Switch value={form.da_sundays} onValueChange={(v) => setAllowance({ da_sundays: v })} trackColor={{ true: theme.accent }} />
+                  </View>
+                ) : null}
+                <ThemedText type="small" themeColor="textSecondary">
+                  {allowance > 0 && fromDate
+                    ? `${formatMoney(allowance, company?.currency)} goes on their sheet every day${form.da_sundays ? '' : ' except Sundays'}, already approved, from ${formatDate(toIso(fromDate))}. Days already on the sheet keep the amount they have.`
+                    : 'Leave the amount empty for none. With an amount, it goes on their sheet every day, already approved, with no receipt needed.'}
+                </ThemedText>
+                {editing !== 'new' && editing.daily_allowance ? <AllowanceDays userId={editing.id} firstName={editing.full_name.split(' ')[0]} currency={company?.currency} /> : null}
                 {editing !== 'new' && editing.reset_requested_at ? (
                   <View style={[styles.asked, { backgroundColor: theme.warningSoft }]}>
                     <SymbolView name={{ ios: 'key.fill', android: 'key', web: 'key' }} size={18} tintColor={theme.warning} />
@@ -191,7 +283,7 @@ export default function UsersScreen() {
                 ) : null}
                 <View style={styles.actions}>
                   <Button title="Cancel" variant="secondary" compact onPress={() => setEditing(null)} />
-                  <Button title="Save" compact loading={busy} onPress={save} disabled={!form.full_name.trim() || !form.email.includes('@') || (editing === 'new' && form.password.length < 8)} />
+                  <Button title="Save" compact loading={busy} onPress={save} disabled={!form.full_name.trim() || !form.email.includes('@') || (editing === 'new' && form.password.length < 8) || allowanceBad || fromBad} />
                 </View>
               </Card>
             </>
@@ -233,6 +325,7 @@ export default function UsersScreen() {
                     </ThemedText>
                     <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
                       {approversPhrase(u) ? `Claims go to ${approversPhrase(u)}` : 'No approver set'}
+                      {u.daily_allowance ? ` · Allowance ${formatMoney(u.daily_allowance, company?.currency)} a day` : ''}
                       {u.is_active ? '' : ' · Inactive'}
                       {editable ? '' : ' · Super admin only'}
                     </ThemedText>

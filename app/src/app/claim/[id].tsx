@@ -28,6 +28,7 @@ const EVENT_LABEL: Record<string, string> = {
   submitted: 'Submitted for approval',
   withdrawn: 'Withdrawn to draft',
   level_approved: 'Approved, sent on',
+  unapproved: 'Un-approved',
   approved: 'Approved',
   rejected: 'Rejected',
   cleared: 'Cleared at month-end',
@@ -76,6 +77,8 @@ export default function ClaimDetailScreen() {
   const p = data.permissions;
   const editable = p.can_edit;
   const canDecide = p.can_decide;
+  // One day's daily allowance: nothing to edit or attach; an administrator may take the day off or put it back.
+  const allowance = claim.kind === 'allowance';
   // The approvers this claim passes through, in order, and where it is among them.
   const approvals = data.approvals ?? [];
   const levels = approvals.length;
@@ -115,7 +118,7 @@ export default function ClaimDetailScreen() {
           <StatCard
             tone={StatusTone[claim.status]}
             icon={STATUS_ICON[claim.status]}
-            label={STATUS_LABEL[claim.status]}
+            label={allowance && claim.status === 'rejected' ? 'Un-approved' : STATUS_LABEL[claim.status]}
             trailing={`Claim #${claim.claim_no}`}
             value={claim.amount}
             format={(n) => formatMoney(Math.round(n), claim.currency)}
@@ -130,7 +133,7 @@ export default function ClaimDetailScreen() {
           {claim.tax_amount > 0 ? <Meta label="Tax included" value={formatMoney(claim.tax_amount, claim.currency)} /> : null}
           {!mine ? <Meta label="Employee" value={[claim.employee.full_name, claim.employee.employee_code, claim.employee.department].filter(Boolean).join(' · ')} /> : null}
           {claim.notes ? <Meta label="Notes" value={claim.notes} /> : null}
-          {claim.decision_note ? <Meta label={claim.status === 'rejected' ? 'Rejected because' : 'Approver note'} value={`${claim.decision_note} — ${claim.decided_by_name ?? ''}`} /> : null}
+          {claim.decision_note ? <Meta label={claim.status === 'rejected' ? (allowance ? 'Un-approved because' : 'Rejected because') : 'Approver note'} value={`${claim.decision_note} — ${claim.decided_by_name ?? ''}`} /> : null}
         </Card>
         </Reveal>
 
@@ -197,8 +200,16 @@ export default function ClaimDetailScreen() {
           </>
         ) : null}
 
-        <SectionTitle>Receipts</SectionTitle>
-        {receipts.length === 0 ? (
+        {allowance ? (
+          <ThemedText type="small" themeColor="textSecondary" style={styles.hint}>
+            {claim.status === 'rejected'
+              ? 'This day is on the sheet but not paid.'
+              : 'The daily allowance goes on the sheet by itself each day, already approved. It needs no receipt.'}
+          </ThemedText>
+        ) : (
+          <SectionTitle>Receipts</SectionTitle>
+        )}
+        {allowance ? null : receipts.length === 0 ? (
           <ThemedText type="small" themeColor="textSecondary" style={styles.hint}>
             No receipt attached.
           </ThemedText>
@@ -250,7 +261,20 @@ export default function ClaimDetailScreen() {
 
         {actionError ? <ErrorNote message={actionError} /> : null}
 
-        {editable || (mine && claim.status === 'submitted') || canDecide ? <SectionTitle>Actions</SectionTitle> : null}
+        {editable || (mine && claim.status === 'submitted') || canDecide || p.can_unapprove || p.can_reapprove ? <SectionTitle>Actions</SectionTitle> : null}
+        {p.can_unapprove ? (
+          <View style={styles.decide}>
+            <Field label="Reason (optional)" value={note} onChangeText={setNote} placeholder="On leave, for example" />
+            <View style={styles.actions}>
+              <Button title="Un-approve this day" variant="danger" loading={busy === 'unapprove'} disabled={busy !== null} onPress={() => run('unapprove', () => api(`/api/v1/claims/${claim.id}/unapprove`, { method: 'POST', body: { note: note.trim() || null } }))} />
+            </View>
+          </View>
+        ) : null}
+        {p.can_reapprove ? (
+          <View style={styles.actions}>
+            <Button title="Approve this day again" icon={{ ios: 'checkmark', android: 'check', web: 'check' }} loading={busy === 'reapprove'} disabled={busy !== null} onPress={() => run('reapprove', () => api(`/api/v1/claims/${claim.id}/reapprove`, { method: 'POST', body: {} }))} />
+          </View>
+        ) : null}
         {editable ? (
           <View style={styles.actions}>
             <Button title={mine ? 'Edit' : 'Edit as approver'} variant="secondary" icon={{ ios: 'pencil', android: 'edit', web: 'edit' }} onPress={() => router.push({ pathname: '/claim/new', params: { id: claim.id } })} />
@@ -306,7 +330,7 @@ export default function ClaimDetailScreen() {
         <View style={styles.timeline}>
           {events.map((e) => (
             <View key={e.id} style={styles.event}>
-              <View style={[styles.dot, { backgroundColor: e.action === 'rejected' ? theme.danger : e.action === 'approved' || e.action === 'level_approved' || e.action === 'cleared' ? theme.success : theme.textSecondary }]} />
+              <View style={[styles.dot, { backgroundColor: e.action === 'rejected' || e.action === 'unapproved' ? theme.danger : e.action === 'approved' || e.action === 'level_approved' || e.action === 'cleared' ? theme.success : theme.textSecondary }]} />
               <View style={styles.eventText}>
                 <ThemedText type="small">
                   {EVENT_LABEL[e.action] ?? e.action}

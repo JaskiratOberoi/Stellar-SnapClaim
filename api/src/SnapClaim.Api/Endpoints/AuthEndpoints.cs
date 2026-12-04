@@ -30,6 +30,10 @@ public static class AuthEndpoints
         public string? ManagerName { get; set; }
         /// <summary>Who approves this person's claims, in order, as a JSON array of {id, full_name}. The first is also the manager.</summary>
         public string Approvers { get; set; } = "[]";
+        /// <summary>The daily allowance, if this person has one: the amount per day, whether Sundays are paid, and the first day it applies to.</summary>
+        public decimal? DailyAllowance { get; set; }
+        public bool DaSundays { get; set; }
+        public DateOnly? DaFrom { get; set; }
         public bool IsActive { get; set; }
         public int SessionVersion { get; set; }
         public string PasswordHash { get; set; } = "";
@@ -43,6 +47,7 @@ public static class AuthEndpoints
     public const string UserSql = """
         SELECT u.id, u.company_id, u.email::text AS email, u.full_name, u.employee_code, u.department, u.role::text AS role,
                u.manager_id, m.full_name AS manager_name, u.is_active, u.session_version, u.password_hash,
+               u.daily_allowance, u.da_sundays, u.da_from,
                (SELECT coalesce(json_agg(json_build_object('id', s.approver_id, 'full_name', a.full_name) ORDER BY s.level), '[]'::json)::text
                   FROM approver_step s JOIN app_user a ON a.id = s.approver_id WHERE s.employee_id = u.id) AS approvers,
                c.name AS company_name, c.currency, c.timezone
@@ -261,6 +266,7 @@ public static class AuthEndpoints
         id = u.Id, email = u.Email, full_name = u.FullName, employee_code = u.EmployeeCode, department = u.Department,
         role = u.Role, manager_id = u.ManagerId, manager_name = u.ManagerName, is_active = u.IsActive,
         approvers = JsonDocument.Parse(u.Approvers).RootElement.Clone(),
+        daily_allowance = u.DailyAllowance is > 0 ? u.DailyAllowance : null, da_sundays = u.DaSundays, da_from = u.DailyAllowance is > 0 ? u.DaFrom : null,
         reset_requested_at = u.ResetRequestedAt,
         capabilities = Roles.Capabilities(u.Role),
     };

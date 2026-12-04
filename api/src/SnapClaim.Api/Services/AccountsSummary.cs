@@ -29,6 +29,9 @@ public sealed class AccountsSummary(SnapClaimOptions options)
     {
         public Guid Id { get; set; }
         public long ClaimNo { get; set; }
+        /// <summary>'allowance' for a day's daily allowance: it needs no receipt and gets no page of its own in the PDF.</summary>
+        public string Kind { get; set; } = "expense";
+        public bool IsAllowance => Kind == Allowances.Kind;
         public DateOnly SpentOn { get; set; }
         public string Title { get; set; } = "";
         public string? Vendor { get; set; }
@@ -56,7 +59,7 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         /// <summary>Who stands behind that word: the approvers, whoever it is waiting on, or who rejected it and why.</summary>
         public string Detail => Status switch
         {
-            "approved" or "cleared" => string.IsNullOrWhiteSpace(ApprovedBy) ? "" : $"By {ApprovedBy}",
+            "approved" or "cleared" => IsAllowance ? "Added automatically" : string.IsNullOrWhiteSpace(ApprovedBy) ? "" : $"By {ApprovedBy}",
             "rejected" => string.Join(": ", new[] { string.IsNullOrWhiteSpace(DecidedByName) ? null : $"By {DecidedByName}", DecisionNote }.Where(x => !string.IsNullOrWhiteSpace(x))),
             _ => WaitingOnName is null ? "No approver set" : ApprovalLevels > 1 ? $"With {WaitingOnName}, level {WaitingLevel} of {ApprovalLevels}" : $"With {WaitingOnName}",
         };
@@ -108,7 +111,7 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         var company = await conn.QuerySingleAsync<(string name, string currency, string timezone)>(
             "SELECT name, currency::text, timezone FROM company WHERE id = @companyId", args);
         var lines = (await conn.QueryAsync<Line>("""
-            SELECT c.id, c.claim_no, c.spent_on, c.title, c.vendor, coalesce(k.name, 'Uncategorised') AS category,
+            SELECT c.id, c.claim_no, c.kind, c.spent_on, c.title, c.vendor, coalesce(k.name, 'Uncategorised') AS category,
                    c.status::text AS status, c.amount, c.tax_amount, c.notes, c.decided_at,
                    coalesce((SELECT string_agg(u.full_name, ', ' ORDER BY s.level) FROM claim_approval s JOIN app_user u ON u.id = coalesce(s.decided_by, s.approver_id)
                               WHERE s.claim_id = c.id AND s.status = 'approved'), d.full_name) AS approved_by,

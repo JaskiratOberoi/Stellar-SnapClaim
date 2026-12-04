@@ -40,7 +40,12 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
         : claim.waiting_on_name
           ? [`With ${claim.waiting_on_name}`, level].filter(Boolean).join(' · ')
           : null;
-  const meta = [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), claim.category?.name ?? 'Uncategorised', claim.vendor, claim.receipt_count === 0 ? 'No receipt' : null]
+  // A day's allowance is its date and nothing else: it has no vendor and needs no receipt.
+  const allowance = claim.kind === 'allowance';
+  const meta = (allowance
+    ? [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), 'Added automatically']
+    : [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), claim.category?.name ?? 'Uncategorised', claim.vendor, claim.receipt_count === 0 ? 'No receipt' : null]
+  )
     .filter(Boolean)
     .join(' · ');
   return (

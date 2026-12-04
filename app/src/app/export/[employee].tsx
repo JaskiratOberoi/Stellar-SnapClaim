@@ -94,7 +94,7 @@ export default function ExportScreen() {
                         <View role="cell" style={styles.colClaim}>
                           <ThemedText type="small">{r.title}</ThemedText>
                           <ThemedText type="caption" themeColor="textMuted">
-                            {[`#${r.claim_no}`, r.category, r.vendor, r.receipts === 0 ? 'No receipt' : null].filter(Boolean).join(' · ')}
+                            {[`#${r.claim_no}`, r.kind === 'allowance' ? null : r.category, r.vendor, r.receipts === 0 && r.kind !== 'allowance' ? 'No receipt' : null].filter(Boolean).join(' · ')}
                           </ThemedText>
                           {wide && payable ? null : (
                             <ThemedText type="caption" style={{ color: ink }}>

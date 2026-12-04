@@ -6,6 +6,7 @@ import { StyleSheet, useWindowDimensions, View } from 'react-native';
 import { ReceiptArt } from '@/components/art';
 import { Button } from '@/components/button';
 import { Chip } from '@/components/chip';
+import { AllowanceGrid } from '@/components/allowance-grid';
 import { InstallCard } from '@/components/install-card';
 import { ClaimRow } from '@/components/claim-row';
 import { GroupCard } from '@/components/group-card';
@@ -46,8 +47,13 @@ export default function TodayScreen() {
   const currency = company?.currency ?? 'INR';
   const money = useCallback((n: number) => formatMoney(Math.round(n), currency), [currency]);
   const whole = (n: number) => String(Math.round(n));
-  const items = list.data?.items ?? [];
+  const everything = list.data?.items ?? [];
+  // The daily allowance is not a claim the person files, so it has a card of its own and stays out of the counts and the cap.
+  const items = everything.filter((c) => c.kind !== 'allowance');
   const period = currentPeriod();
+  const allowance = everything.filter((c) => c.kind === 'allowance' && c.period === period);
+  const allowancePaid = allowance.filter((c) => c.status === 'approved' || c.status === 'cleared');
+  const allowanceTotal = allowancePaid.reduce((s, c) => s + c.amount, 0);
   const monthItems = items.filter((c) => c.period === period);
   const live = monthItems.filter((c) => c.status !== 'rejected' && c.status !== 'draft');
   const total = live.reduce((s, c) => s + c.amount, 0);
@@ -206,6 +212,25 @@ export default function TodayScreen() {
             </Reveal>
           );
         })}
+        {allowance.length > 0 && filter === 'all' ? (
+          <Reveal y={10} delay={groups.length * 60} style={styles.group}>
+            <GroupCard
+              tone="blue"
+              icon={{ ios: 'calendar', android: 'calendar_today', web: 'calendar_today' }}
+              kicker={pluralise(allowancePaid.length, 'day')}
+              title="Daily allowance"
+              subtitle={`${formatMoney(allowanceTotal, currency)} this month`}>
+              <View style={styles.allowance}>
+                <AllowanceGrid
+                  period={period}
+                  today={toIso(new Date())}
+                  days={allowance.map((c) => ({ day: c.spent_on, claim_id: c.id, status: c.status, amount: c.amount }))}
+                  onPressDay={(d) => router.push({ pathname: '/claim/[id]', params: { id: d.claim_id } })}
+                />
+              </View>
+            </GroupCard>
+          </Reveal>
+        ) : null}
         {groups.length > 0 && !groups.some((g) => g.status === 'draft') ? (
           <View style={styles.actions}>
             <Button title="Snap a receipt" icon={{ ios: 'camera.fill', android: 'photo_camera', web: 'photo_camera' }} onPress={() => router.push('/claim/new')} />
@@ -213,7 +238,7 @@ export default function TodayScreen() {
           </View>
         ) : null}
         <ThemedText type="caption" themeColor="textMuted" style={styles.foot}>
-          {list.data ? `${pluralise(list.data.total, 'claim')} on record` : ''}
+          {list.data ? `${pluralise(items.length, 'claim')} on record` : ''}
         </ThemedText>
       </>
     </Screen>
@@ -231,6 +256,7 @@ const styles = StyleSheet.create({
   ticks: { flexDirection: 'row', gap: Spacing.one + Spacing.half },
   tick: { width: 14, height: 18, borderRadius: 4, borderWidth: 1.5 },
   group: { paddingTop: Spacing.three },
+  allowance: { paddingHorizontal: Spacing.three, paddingTop: Spacing.one, paddingBottom: Spacing.three },
   emptyArt: { alignItems: 'center', paddingTop: Spacing.two },
   actions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: Spacing.two, paddingHorizontal: Spacing.three, paddingTop: Spacing.four },
   foot: { paddingHorizontal: Spacing.three, paddingTop: Spacing.four, textAlign: 'center' },

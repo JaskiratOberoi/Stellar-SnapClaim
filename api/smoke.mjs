@@ -296,6 +296,75 @@ const madeAdmin = await call('PUT', `/api/v1/admin/users/${onboarded.data.id}`, 
 assert.equal(madeAdmin.status, 200, JSON.stringify(madeAdmin.data));
 log('Super admin can still hand out admin and deactivate the smoke account');
 
+// Daily allowance: a fixed amount that lands on a person's sheet every day, already approved; Sundays only if theirs are paid.
+const serverToday = (await call('GET', `/api/v1/admin/users/${ravi.user.id}/allowance`, { token: director.access_token })).data.today;
+const dayBefore = (isoDay, n) => new Date(Date.parse(isoDay + 'T00:00:00Z') - n * 86400000).toISOString().slice(0, 10);
+const isSunday = (isoDay) => new Date(isoDay + 'T00:00:00Z').getUTCDay() === 0;
+const weekAgo = dayBefore(serverToday, 7);
+const lastEight = Array.from({ length: 8 }, (_, i) => dayBefore(serverToday, 7 - i));
+const workdays = lastEight.filter((d) => !isSunday(d));
+const paidPerson = { email: `allowance-${stamp}@snapclaim.local`, full_name: 'Smoke Allowance', role: 'employee', password: 'Welcome123!', approver_ids: [manager.user.id] };
+const withAllowance = await call('POST', '/api/v1/admin/users', { token: director.access_token, body: { ...paidPerson, daily_allowance: 250, da_sundays: false, da_from: weekAgo } });
+assert.equal(withAllowance.status, 201, JSON.stringify(withAllowance.data));
+assert.equal(withAllowance.data.daily_allowance, 250);
+assert.equal(withAllowance.data.da_from, weekAgo);
+const paidId = withAllowance.data.id;
+const savePaid = (changes) => call('PUT', `/api/v1/admin/users/${paidId}`, { token: director.access_token, body: { ...paidPerson, password: null, ...changes } });
+const allowanceOf = async () => (await call('GET', `/api/v1/admin/users/${paidId}/allowance?period=${serverToday.slice(0, 7)}`, { token: director.access_token })).data;
+const entries = async () => (await call('GET', '/api/v1/claims/?scope=all&limit=1000&employeeId=' + paidId, { token: director.access_token })).data.items.filter((c) => c.kind === 'allowance');
+let sheet = await entries();
+assert.deepEqual(sheet.map((c) => c.spent_on).sort(), workdays, 'one entry for each day since the start, Sundays left out');
+assert.ok(sheet.every((c) => c.status === 'approved' && c.amount === 250 && c.category?.name === 'Daily allowance'), 'each is approved, for the daily amount');
+assert.equal((await savePaid({ daily_allowance: 250, da_sundays: false, da_from: weekAgo })).status, 200);
+assert.equal((await entries()).length, workdays.length, 'saving the same settings again adds nothing');
+log(`Daily allowance of 250 from ${weekAgo}: ${sheet.length} approved entries, none on a Sunday`);
+
+// The person sees the entries but cannot change them; only an administrator takes a day off or puts it back.
+const paid = await login(paidPerson.email, paidPerson.password);
+const aDay = sheet.find((c) => c.spent_on === workdays[0]);
+const theirs = (await call('GET', `/api/v1/claims/${aDay.id}`, { token: paid.access_token })).data;
+assert.deepEqual([theirs.permissions.can_edit, theirs.permissions.can_delete, theirs.permissions.can_submit, theirs.permissions.can_unapprove], [false, false, false, false]);
+assert.equal((await call('POST', `/api/v1/claims/${aDay.id}/unapprove`, { token: manager.access_token, body: {} })).status, 403, 'an approver cannot un-approve a day');
+const off = await call('POST', `/api/v1/claims/${aDay.id}/unapprove`, { token: director.access_token, body: { note: 'On leave' } });
+assert.equal(off.status, 200, JSON.stringify(off.data));
+assert.equal(off.data.claim.status, 'rejected');
+assert.equal(off.data.permissions.can_reapprove, true);
+assert.equal((await call('POST', `/api/v1/claims/${aDay.id}/unapprove`, { token: director.access_token, body: {} })).status, 409, 'a day is un-approved once');
+for (const [method, path, body] of [['PUT', '', { title: 'Mine now', amount: 9999, spent_on: aDay.spent_on }], ['POST', '/submit', undefined], ['DELETE', '', undefined]]) {
+  const tried = await call(method, `/api/v1/claims/${aDay.id}${path}`, { token: paid.access_token, body });
+  assert.equal(tried.status, 409, `the person cannot ${method} ${path || 'the entry'}: ${tried.status}`);
+}
+const allowanceMonth = await allowanceOf();
+const inMonth = (list) => list.filter((d) => d.slice(0, 7) === serverToday.slice(0, 7));
+assert.equal(allowanceMonth.days.length, inMonth(workdays).length);
+assert.equal(allowanceMonth.paid_days, allowanceMonth.days.filter((d) => d.status !== 'rejected').length);
+assert.equal((await entries()).length, workdays.length, 'an un-approved day is not added again');
+const paidExport = (await call('GET', `/api/v1/months/${aDay.period}/export/${paidId}`, { token: director.access_token })).data;
+assert.equal(paidExport.rows.find((r) => r.spent_on === aDay.spent_on).status, 'rejected', 'the export shows the day as rejected');
+assert.ok(paidExport.rows.every((r) => r.kind === 'allowance'));
+assert.equal((await call('GET', paidExport.files[1].path, { token: director.access_token })).status, 200, 'the PDF builds with allowance rows and no receipt pages');
+const back = await call('POST', `/api/v1/claims/${aDay.id}/reapprove`, { token: director.access_token });
+assert.equal(back.data.claim.status, 'approved');
+assert.equal((await call('POST', `/api/v1/claims/${aDay.id}/reapprove`, { token: director.access_token })).status, 409);
+log('An administrator un-approved one day and approved it again; the person and their approver cannot, and the day is not added twice');
+
+// Sundays, the amount, and what an older copy of the app sends.
+const sundaysOn = await savePaid({ daily_allowance: 250, da_sundays: true, da_from: weekAgo });
+assert.equal(sundaysOn.data.da_from, serverToday, 'a change of rule applies from today unless a start date is named');
+assert.equal((await entries()).length, workdays.length + (isSunday(serverToday) ? 1 : 0), 'Sundays already gone by are not added');
+assert.equal((await savePaid({ daily_allowance: 250, da_sundays: true, da_from: weekAgo })).data.da_from, weekAgo, 'naming a start date reaches back');
+sheet = await entries();
+assert.deepEqual(sheet.map((c) => c.spent_on).sort(), lastEight, 'with Sundays paid from a week ago, every day has an entry');
+const raised = await savePaid({ daily_allowance: 300, da_sundays: true, da_from: weekAgo });
+assert.equal(raised.data.daily_allowance, 300);
+assert.ok((await entries()).every((c) => c.amount === 250), 'days already on the sheet keep the amount they were written with');
+const older = await savePaid({});
+assert.deepEqual([older.data.daily_allowance, older.data.da_sundays], [300, true], 'a save that says nothing about the allowance leaves it alone');
+const noMore = await savePaid({ daily_allowance: 0, is_active: false });
+assert.equal(noMore.data.daily_allowance, null);
+assert.equal((await entries()).length, lastEight.length, 'turning it off keeps what is on the sheet');
+log('Sundays apply from today unless a start date is named; a new amount leaves earlier days alone; 0 turns it off');
+
 // Export: one person's month and nobody else's, whatever the claims' status. There is no whole-company workbook.
 const colleague = (await call('POST', '/api/v1/claims/', { token: anita.access_token, body: { title: 'Auto to the client', category_id: meals.id, amount: 120, spent_on: spentOn, submit: true } })).data;
 assert.equal(colleague.claim.status, 'submitted', JSON.stringify(colleague));

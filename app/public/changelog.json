@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "id": "2026-12-04-daily-allowance",
+      "date": "2026-12-04",
+      "title": "Daily allowance, and drag to reorder",
+      "items": [
+        "A person can have a daily allowance. It goes on their sheet every day, already approved, with no receipt.",
+        "Choose for each person whether Sundays are paid.",
+        "Un-approve any one day from the calendar under People, and approve it again the same way.",
+        "Drag approvers by the grip to change their order."
+      ]
+    },
+    {
       "id": "2026-11-15-approval-levels",
       "date": "2026-11-15",
       "title": "More than one approver",

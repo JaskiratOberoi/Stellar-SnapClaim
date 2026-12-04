@@ -15,10 +15,16 @@ public static class ClaimEndpoints
         string Title, Guid? CategoryId, string? Vendor, DateOnly SpentOn, string? Currency, decimal Amount, decimal? TaxAmount,
         string? Notes, List<LineInput>? Lines, List<Guid>? ReceiptIds, bool Submit = false);
 
+    public sealed record UnapproveRequest(string? Note);
+
     public sealed class ClaimRow
     {
         public Guid Id { get; set; }
         public long ClaimNo { get; set; }
+        /// <summary>'expense' for a claim someone filed; 'allowance' for one day's daily allowance, which the server adds already approved.</summary>
+        public string Kind { get; set; } = "expense";
+        public bool IsAllowance => Kind == Allowances.Kind;
+        public string EmployeeRole { get; set; } = "";
         public Guid EmployeeId { get; set; }
         public string EmployeeName { get; set; } = "";
         public string? EmployeeCode { get; set; }
@@ -72,7 +78,7 @@ public static class ClaimEndpoints
     }
 
     public const string ClaimSql = """
-        SELECT c.id, c.claim_no, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department,
+        SELECT c.id, c.claim_no, c.kind, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department, e.role::text AS employee_role,
                c.title, c.category_id, k.code AS category_code, k.name AS category_name, c.vendor, c.spent_on, c.period,
                c.currency, c.amount, c.tax_amount, c.notes, c.status::text AS status, c.policy_flags::text AS policy_flags,
                c.submitted_at, c.decided_by, d.full_name AS decided_by_name, c.decided_at, c.decision_note, c.cleared_at,
@@ -95,7 +101,7 @@ public static class ClaimEndpoints
 
     public static object Shape(ClaimRow c) => new
     {
-        id = c.Id, claim_no = c.ClaimNo,
+        id = c.Id, claim_no = c.ClaimNo, kind = c.Kind,
         employee = new { id = c.EmployeeId, full_name = c.EmployeeName, employee_code = c.EmployeeCode, department = c.Department },
         title = c.Title,
         category = c.CategoryId is null ? null : new { id = c.CategoryId, code = c.CategoryCode, name = c.CategoryName },
@@ -180,6 +186,7 @@ public static class ClaimEndpoints
             await using var conn = await db.Open();
             await using var tx = await conn.BeginTransactionAsync();
             var claim = await Load(conn, me, id, tx);
+            if (claim.IsAllowance) throw ApiException.Conflict("allowance", "A daily allowance entry cannot be edited");
             var own = claim.EmployeeId == me.UserId;
             var ownEditable = own && (claim.Status is "draft" or "rejected");
             var approverEditable = claim.Status == "submitted" && me.MayDecide(claim.EmployeeId, claim.WaitingOn);
@@ -233,12 +240,53 @@ public static class ClaimEndpoints
         {
             var me = Current.From(http.User);
             await using var conn = await db.Open();
-            var n = await conn.ExecuteAsync("DELETE FROM claim WHERE id = @id AND employee_id = @userId AND status IN ('draft','rejected')", new { id, userId = me.UserId });
+            var n = await conn.ExecuteAsync("DELETE FROM claim WHERE id = @id AND employee_id = @userId AND status IN ('draft','rejected') AND kind = 'expense'", new { id, userId = me.UserId });
             if (n == 0) throw ApiException.Conflict("not_deletable", "Only your own draft or rejected claims can be deleted");
             await Audit.Log(conn, null, http, me, "claim.delete", "claim", id, "Deleted a draft or rejected claim");
             return Results.NoContent();
         }).RequireAuthorization(Policies.User);
+
+        // One day's daily allowance, taken off: it stays on the sheet as rejected, so it is not paid and the clock does not add it again.
+        g.MapPost("/{id:guid}/unapprove", async (Guid id, UnapproveRequest? req, HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            var note = string.IsNullOrWhiteSpace(req?.Note) ? "Not payable for this day" : req!.Note!.Trim();
+            await using var conn = await db.Open();
+            await using var tx = await conn.BeginTransactionAsync();
+            var claim = await Load(conn, me, id, tx, forUpdate: true);
+            if (!MayRuleOnAllowance(me, claim)) throw ApiException.Forbidden("Only an administrator can un-approve a day's allowance");
+            if (claim.Status != "approved")
+                throw ApiException.Conflict("not_approved", claim.Status == "cleared" ? "This day was already cleared when the month was closed" : "This day's allowance is not approved");
+            await conn.ExecuteAsync("UPDATE claim SET status = 'rejected', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now() WHERE id = @id", new { id, userId = me.UserId, note }, tx);
+            await Event(conn, tx, id, me.UserId, "unapproved", note);
+            await Audit.Log(conn, tx, http, me, "allowance.unapprove", "claim", id, $"Un-approved {claim.EmployeeName}'s daily allowance for {claim.SpentOn:d MMM yyyy} ({claim.Amount:0.##})", new { note, day = claim.SpentOn });
+            await tx.CommitAsync();
+            return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
+        }).RequireAuthorization(Policies.Reviewer);
+
+        // ...and put back.
+        g.MapPost("/{id:guid}/reapprove", async (Guid id, HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            await using var conn = await db.Open();
+            await using var tx = await conn.BeginTransactionAsync();
+            var claim = await Load(conn, me, id, tx, forUpdate: true);
+            if (!MayRuleOnAllowance(me, claim)) throw ApiException.Forbidden("Only an administrator can approve a day's allowance again");
+            if (claim.Status != "rejected") throw ApiException.Conflict("not_unapproved", "This day's allowance is not un-approved");
+            await conn.ExecuteAsync("UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = NULL, updated_at = now() WHERE id = @id", new { id, userId = me.UserId }, tx);
+            await Event(conn, tx, id, me.UserId, "approved", "Daily allowance approved again.");
+            await Audit.Log(conn, tx, http, me, "allowance.reapprove", "claim", id, $"Approved {claim.EmployeeName}'s daily allowance for {claim.SpentOn:d MMM yyyy} again ({claim.Amount:0.##})", new { day = claim.SpentOn });
+            await tx.CommitAsync();
+            return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
+        }).RequireAuthorization(Policies.Reviewer);
     }
+
+    /// <summary>
+    /// Who may un-approve a day's allowance or approve it again: whoever may
+    /// look after that person under People. The super admin for anyone,
+    /// themself included; an admin for employees and approvers.
+    /// </summary>
+    private static bool MayRuleOnAllowance(Current me, ClaimRow claim) => claim.IsAllowance && me.IsReviewer && me.MayAssign(claim.EmployeeRole);
 
     private static void Validate(ClaimInput input)
     {
@@ -271,6 +319,7 @@ public static class ClaimEndpoints
     public static async Task Submit(NpgsqlConnection conn, NpgsqlTransaction tx, Current me, Guid id, HttpContext? http = null)
     {
         var claim = await conn.QuerySingleAsync<ClaimRow>(ClaimSql + " WHERE c.id = @id", new { id }, tx);
+        if (claim.IsAllowance) throw ApiException.Conflict("allowance", "A daily allowance entry is not submitted; an administrator approves it again");
         if (claim.Status is not ("draft" or "rejected")) throw ApiException.Conflict("not_submittable", $"A {claim.Status} claim cannot be submitted");
         var flags = await PolicyEngine.Evaluate(conn, me.CompanyId, claim.EmployeeId, id, claim.CategoryId, claim.Amount, claim.SpentOn, claim.ReceiptCount > 0, claim.Vendor);
         var blocking = flags.Where(f => f.Severity == "block").ToList();
@@ -296,9 +345,9 @@ public static class ClaimEndpoints
         => conn.ExecuteAsync("INSERT INTO claim_event(claim_id, actor_id, action, note) VALUES (@claimId, @actorId, @action, @note)", new { claimId, actorId, action, note }, tx);
 
     /// <summary>Loads a claim the caller may see: their own, one they are an approver of (at any level), or any (admins).</summary>
-    public static async Task<ClaimRow> Load(NpgsqlConnection conn, Current me, Guid id, NpgsqlTransaction? tx = null)
+    public static async Task<ClaimRow> Load(NpgsqlConnection conn, Current me, Guid id, NpgsqlTransaction? tx = null, bool forUpdate = false)
     {
-        var claim = await conn.QuerySingleOrDefaultAsync<ClaimRow>(ClaimSql + " WHERE c.id = @id AND c.company_id = @companyId", new { id, companyId = me.CompanyId }, tx)
+        var claim = await conn.QuerySingleOrDefaultAsync<ClaimRow>(ClaimSql + " WHERE c.id = @id AND c.company_id = @companyId" + (forUpdate ? " FOR UPDATE OF c" : ""), new { id, companyId = me.CompanyId }, tx)
             ?? throw ApiException.NotFound("Claim");
         if (claim.EmployeeId == me.UserId || me.SeesAllClaims) return claim;
         if (me.IsApprover && claim.Status != "draft"
@@ -309,8 +358,10 @@ public static class ClaimEndpoints
     public static async Task<object> Detail(NpgsqlConnection conn, Current me, ClaimRow claim)
     {
         var own = claim.EmployeeId == me.UserId;
-        var ownEditable = own && (claim.Status is "draft" or "rejected");
+        // A daily allowance entry is nobody's to edit, submit or delete; an administrator un-approves the day or approves it again.
+        var ownEditable = own && !claim.IsAllowance && (claim.Status is "draft" or "rejected");
         var decides = claim.Status == "submitted" && me.MayDecide(claim.EmployeeId, claim.WaitingOn);
+        var rules = MayRuleOnAllowance(me, claim);
         var lines = await conn.QueryAsync<LineRow>("SELECT id, description, quantity, unit_price, amount FROM claim_line WHERE claim_id = @id ORDER BY sort_order", new { id = claim.Id });
         var receipts = await conn.QueryAsync<ReceiptEndpoints.ReceiptRow>(ReceiptEndpoints.ReceiptSql + " WHERE claim_id = @id ORDER BY created_at", new { id = claim.Id });
         var approvals = await Approvals.Steps(conn, claim.Id);
@@ -334,6 +385,8 @@ public static class ClaimEndpoints
                 can_withdraw = own && claim.Status == "submitted",
                 can_delete = ownEditable,
                 can_decide = decides,
+                can_unapprove = rules && claim.Status == "approved",
+                can_reapprove = rules && claim.Status == "rejected",
             },
         };
     }

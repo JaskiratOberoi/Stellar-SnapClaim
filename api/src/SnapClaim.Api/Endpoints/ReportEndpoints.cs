@@ -110,7 +110,7 @@ public static partial class ReportEndpoints
                 period,
                 employee = new { id = s.Employee.Id, full_name = s.Employee.FullName, employee_code = s.Employee.EmployeeCode, department = s.Employee.Department, approvers = s.Employee.Approvers },
                 currency = s.Currency,
-                rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, detail = l.Detail, amount = l.Amount, receipts = l.ReceiptCount }),
+                rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, kind = l.Kind, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, detail = l.Detail, amount = l.Amount, receipts = l.ReceiptCount }),
                 files = new object[]
                 {
                     new { kind = "xlsx", name = AccountsFiles.XlsxName(s), path = $"/api/v1/months/{period}/export/{employeeId}/summary.xlsx" },
@@ -163,7 +163,7 @@ public static partial class ReportEndpoints
                 subject = AccountsSummary.Subject(s),
                 employee = new { id = s.Employee.Id, full_name = s.Employee.FullName, employee_code = s.Employee.EmployeeCode, department = s.Employee.Department, approvers = s.Employee.Approvers },
                 currency = s.Currency,
-                rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, amount = l.Amount, approved_by = l.ApprovedBy, receipts = l.ReceiptCount }),
+                rows = s.Lines.Select(l => new { claim_no = l.ClaimNo, kind = l.Kind, spent_on = l.SpentOn, title = l.Title, vendor = l.Vendor, category = l.Category, status = l.Status, amount = l.Amount, approved_by = l.ApprovedBy, receipts = l.ReceiptCount }),
                 // What will travel with the mail; each can be opened from the review screen first.
                 attachments = new object[]
                 {

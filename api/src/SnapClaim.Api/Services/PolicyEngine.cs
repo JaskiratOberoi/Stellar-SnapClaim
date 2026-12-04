@@ -59,6 +59,7 @@ public static class PolicyEngine
             var monthTotal = await conn.ExecuteScalarAsync<decimal>("""
                 SELECT coalesce(sum(amount), 0) FROM claim
                 WHERE employee_id = @employeeId AND period = @period AND status <> 'rejected' AND status <> 'draft'
+                  AND kind = 'expense'  -- the daily allowance is an entitlement, not spending against the cap
                   AND (@claimId::uuid IS NULL OR id <> @claimId)
                   AND (@categoryId::uuid IS NULL OR @specific = false OR category_id = @categoryId)
                 """, new { employeeId, period = spentOn.ToString("yyyy-MM"), claimId, categoryId, specific = specific?.MaxPerMonth is not null });
@@ -71,7 +72,7 @@ public static class PolicyEngine
             var dup = await conn.ExecuteScalarAsync<int>("""
                 SELECT count(*) FROM claim
                 WHERE employee_id = @employeeId AND spent_on = @spentOn AND amount = @amount AND lower(vendor) = lower(@vendor)
-                  AND status <> 'rejected' AND (@claimId::uuid IS NULL OR id <> @claimId)
+                  AND status <> 'rejected' AND kind = 'expense' AND (@claimId::uuid IS NULL OR id <> @claimId)
                 """, new { employeeId, spentOn, amount, vendor = vendor.Trim(), claimId });
             if (dup > 0)
                 flags.Add(new("possible_duplicate", $"Another claim for {vendor.Trim()} on {spentOn:dd MMM} for the same amount exists", "warn"));

@@ -58,7 +58,8 @@ export default function SendToAccountsScreen() {
   };
 
   const last = data?.last_sent ?? null;
-  const bare = data ? data.rows.filter((r) => r.receipts === 0).length : 0;
+  // A day's allowance needs no receipt, so it is not one of the claims missing theirs.
+  const bare = data ? data.rows.filter((r) => r.receipts === 0 && r.kind !== 'allowance').length : 0;
   const unchanged = last !== null && data !== null && last.claim_count === data.claim_count && Math.abs(last.total_amount - data.total) < 0.005;
 
   return (
@@ -138,7 +139,7 @@ export default function SendToAccountsScreen() {
                     <View role="cell" style={styles.colClaim}>
                       <ThemedText type="small">{r.title}</ThemedText>
                       <ThemedText type="caption" themeColor="textMuted">
-                        {[`#${r.claim_no}`, wide ? null : r.category, r.vendor, r.receipts === 0 ? 'No receipt' : null].filter(Boolean).join(' · ')}
+                        {[`#${r.claim_no}`, wide ? null : r.category, r.vendor, r.receipts === 0 && r.kind !== 'allowance' ? 'No receipt' : null].filter(Boolean).join(' · ')}
                       </ThemedText>
                     </View>
                     {wide ? (

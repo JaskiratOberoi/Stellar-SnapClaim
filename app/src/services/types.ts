@@ -1,7 +1,16 @@
 export type Role = 'super_admin' | 'admin' | 'approver' | 'employee';
 
 /** What the caller may do with one claim, decided by the API. */
-export type ClaimPermissions = { can_edit: boolean; can_submit: boolean; can_withdraw: boolean; can_delete: boolean; can_decide: boolean };
+export type ClaimPermissions = {
+  can_edit: boolean;
+  can_submit: boolean;
+  can_withdraw: boolean;
+  can_delete: boolean;
+  can_decide: boolean;
+  /** A day's daily allowance only: an administrator may take it off the payable total, or put it back. */
+  can_unapprove?: boolean;
+  can_reapprove?: boolean;
+};
 
 export type AuditEntry = {
   id: number;
@@ -29,6 +38,10 @@ export type User = {
   manager_name?: string | null;
   /** Who approves this person's claims, in order. A claim is approved once each of them has approved it. */
   approvers?: { id: string; full_name: string }[];
+  /** The daily allowance, if the person has one: the amount per day, whether Sundays are paid, and the first day it applies to (YYYY-MM-DD). */
+  daily_allowance?: number | null;
+  da_sundays?: boolean;
+  da_from?: string | null;
   is_active: boolean;
   capabilities: string[];
   /** Set for administrators only: when this person asked for a new password, while that request is open. */
@@ -90,6 +103,8 @@ export type Receipt = {
 export type Claim = {
   id: string;
   claim_no: number;
+  /** 'allowance' is one day's daily allowance: the server adds it already approved, and nobody edits it. */
+  kind?: 'expense' | 'allowance';
   employee: { id: string; full_name: string; employee_code?: string | null; department?: string | null };
   title: string;
   category: { id: string; code: string; name: string } | null;
@@ -197,7 +212,7 @@ export type AccountsSummary = {
   subject: string;
   employee: { id: string; full_name: string; employee_code: string | null; department: string | null; approvers: string | null };
   currency: string;
-  rows: { claim_no: number; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; amount: number; approved_by: string | null; receipts: number }[];
+  rows: { claim_no: number; kind?: 'expense' | 'allowance'; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; amount: number; approved_by: string | null; receipts: number }[];
   /** The files that go with the mail; each path can be downloaded to look at first. */
   attachments: MonthFile[];
   claim_count: number;
@@ -206,6 +221,21 @@ export type AccountsSummary = {
   pending_amount: number;
   rejected: number;
   last_sent: { sent_at: string; sent_by_name: string | null; to_email: string; claim_count: number; total_amount: number } | null;
+};
+
+/** One person's daily allowance for a month: their settings, and each day that has an entry. */
+export type AllowanceMonth = {
+  period: string;
+  /** Today by the company's clock, YYYY-MM-DD. */
+  today: string;
+  daily_allowance: number | null;
+  da_sundays: boolean;
+  da_from: string | null;
+  /** Whether the caller may un-approve a day or approve it again. */
+  can_rule: boolean;
+  days: { day: string; claim_id: string; status: ClaimStatus; amount: number }[];
+  paid_days: number;
+  paid_total: number;
 };
 
 /** A file a reviewer can download: an Excel sheet or a PDF. */
@@ -217,7 +247,7 @@ export type PersonExport = {
   employee: { id: string; full_name: string; employee_code: string | null; department: string | null; approvers: string | null };
   currency: string;
   /** detail: who approved it, who it is waiting on, or who rejected it and why. */
-  rows: { claim_no: number; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; detail: string; amount: number; receipts: number }[];
+  rows: { claim_no: number; kind?: 'expense' | 'allowance'; spent_on: string; title: string; vendor: string | null; category: string; status: ClaimStatus; detail: string; amount: number; receipts: number }[];
   files: MonthFile[];
   claim_count: number;
   payable_count: number;

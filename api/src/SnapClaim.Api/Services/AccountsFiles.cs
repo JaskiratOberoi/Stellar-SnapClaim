@@ -102,7 +102,7 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
                 w.Cell(row, 6).Value = l.Detail;
                 if (!l.IsPayable) w.Range(row, 4, row, 6).Style.Font.SetFontColor(l.Status == "rejected" ? muted : XLColor.FromHtml("#8A5A06"));
             }
-            w.Cell(row, cReceipt).Value = l.ReceiptCount > 0 ? "Y" : "N";
+            w.Cell(row, cReceipt).Value = l.IsAllowance ? "NA" : l.ReceiptCount > 0 ? "Y" : "N";
             w.Cell(row, cNo).Value = l.ClaimNo;
             w.Range(row, 1, row, headers.Length).Style.Border.SetBottomBorder(XLBorderStyleValues.Hair).Border.SetBottomBorderColor(rule);
             row++;
@@ -241,6 +241,8 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
             Cover(doc, s, preparedBy, type);
             foreach (var line in s.Lines)
             {
+                // A day's allowance has no receipt to show; it is a row in the table and nothing more.
+                if (line.IsAllowance) continue;
                 var mine = receipts[line.Id].ToList();
                 if (mine.Count == 0)
                 {
@@ -364,7 +366,8 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
             for (var i = 0; i < under.Count; i++) g.DrawString(under[i], type.Label, muted, new XPoint(xWhat, b + what.Count * 12 - 1 + i * 11));
             for (var i = 0; i < kind.Count; i++) g.DrawString(kind[i], type.Body, ink, new XPoint(xType, b + i * 12));
             if (all) g.DrawString(l.Word, type.Body, l.IsPayable ? ink : l.Status == "rejected" ? muted : amber, new XPoint(xStatus, b));
-            g.DrawString(l.ReceiptCount > 0 ? "Y" : "N", l.ReceiptCount > 0 ? type.Body : type.BodyStrong, l.ReceiptCount > 0 ? ink : new XSolidBrush(Amber), new XPoint(xReceipt + 10, b));
+            if (l.IsAllowance) g.DrawString("NA", type.Body, muted, new XPoint(xReceipt + 6, b));
+            else g.DrawString(l.ReceiptCount > 0 ? "Y" : "N", l.ReceiptCount > 0 ? type.Body : type.BodyStrong, l.ReceiptCount > 0 ? ink : new XSolidBrush(Amber), new XPoint(xReceipt + 10, b));
             g.DrawString(AccountsSummary.Money(l.Amount, s.Currency), type.Body, l.IsPayable ? ink : muted, new XRect(right - 110, y, 110, 22), XStringFormats.CenterRight);
             y += h;
             g.DrawLine(new XPen(Rule, 0.5), Margin, y, PageW - Margin, y);
@@ -391,7 +394,13 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
             g.DrawString($"Not included: {(s.Pending == 1 ? "1 claim" : $"{s.Pending} claims")} still awaiting approval ({AccountsSummary.Money(s.PendingAmount, s.Currency)}).", type.Body, new XSolidBrush(Amber), new XPoint(Margin, y));
             y += 15;
         }
-        g.DrawString("Each claim follows on its own page, with its receipt below the details.", type.Body, muted, new XPoint(Margin, y));
+        var days = s.Lines.Count(l => l.IsAllowance);
+        if (days < s.Lines.Count)
+        {
+            g.DrawString("Each claim follows on its own page, with its receipt below the details.", type.Body, muted, new XPoint(Margin, y));
+            y += 15;
+        }
+        if (days > 0) g.DrawString("Daily allowance needs no receipt, so those days have no page of their own.", type.Body, muted, new XPoint(Margin, y));
         g.Dispose();
     }
 
