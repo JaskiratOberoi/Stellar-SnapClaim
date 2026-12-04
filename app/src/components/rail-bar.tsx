@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { VersionTag } from '@/components/changelog';
 import { ThemedText } from '@/components/themed-text';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
@@ -24,6 +25,7 @@ export function SideNav({ state, descriptors, navigateToTab }: SideNavProps) {
       <ThemedText type="serif" style={styles.wordmark}>
         SnapClaim
       </ThemedText>
+      <VersionTag style={styles.version} />
       {state.routes.map((route, i) => {
         const { options } = descriptors[route.key];
         const focused = state.index === i;
@@ -52,6 +54,7 @@ export function SideNav({ state, descriptors, navigateToTab }: SideNavProps) {
 
 const styles = StyleSheet.create({
   nav: { width: 208, borderRightWidth: 1, paddingHorizontal: Spacing.three, gap: Spacing.half },
-  wordmark: { paddingHorizontal: Spacing.two, paddingBottom: Spacing.four, fontSize: 28, lineHeight: 34 },
+  wordmark: { paddingHorizontal: Spacing.two, fontSize: 28, lineHeight: 34 },
+  version: { paddingHorizontal: Spacing.two, paddingTop: Spacing.half, paddingBottom: Spacing.four },
   item: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two + Spacing.half, paddingHorizontal: Spacing.two + Spacing.half, paddingVertical: Spacing.two + Spacing.half, borderRadius: Radius.small },
 });

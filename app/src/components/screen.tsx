@@ -4,6 +4,7 @@ import { useMemo, useRef, type ComponentRef, type ReactNode } from 'react';
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent, type StyleProp, type ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { VersionTag } from '@/components/changelog';
 import { ThemedText } from '@/components/themed-text';
 import { MaxContentWidth, Radius, SidebarWidth, Spacing } from '@/constants/theme';
 import { ScrollCtx } from '@/guide/guide';
@@ -63,9 +64,12 @@ export function Screen({ title, eyebrow, subtitle, action, back, large, scroll, 
                   <SymbolView name={{ ios: 'chevron.left', android: 'arrow_back', web: 'arrow_back' }} size={18} tintColor={theme.text} />
                 </Tap>
               ) : (
-                <ThemedText type="serif" style={styles.wordmark}>
-                  SnapClaim
-                </ThemedText>
+                <View style={styles.brand}>
+                  <ThemedText type="serif" style={styles.wordmark}>
+                    SnapClaim
+                  </ThemedText>
+                  <VersionTag />
+                </View>
               )}
               <View style={styles.spacer} />
               {action}
@@ -165,6 +169,7 @@ const styles = StyleSheet.create({
   inner: { width: '100%', maxWidth: MaxContentWidth, gap: Spacing.three },
   topBar: { flexDirection: 'row', alignItems: 'center', minHeight: 52, gap: Spacing.two },
   wordmark: { fontSize: 24, lineHeight: 30 },
+  brand: { flexDirection: 'row', alignItems: 'baseline', gap: Spacing.two },
   spacer: { flex: 1 },
   back: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center' },
   titleRow: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.three, paddingTop: Spacing.two, paddingBottom: Spacing.two },

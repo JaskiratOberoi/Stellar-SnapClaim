@@ -4,7 +4,7 @@ import { ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { Button } from '@/components/button';
-import { newerThanBundled, ReleaseNotes, type Release } from '@/components/changelog';
+import { newerThanBundled, ReleaseNotes, VERSION, type Release } from '@/components/changelog';
 import { ThemedText } from '@/components/themed-text';
 import { Radius, Spacing } from '@/constants/theme';
 import { useTheme } from '@/hooks/use-theme';
@@ -26,6 +26,8 @@ export function UpdateBanner() {
   const { height } = useWindowDimensions();
   const [waiting, setWaiting] = useState<ServiceWorker | null>(null);
   const [notes, setNotes] = useState<Release[]>([]);
+  // The version the waiting build is, as the site's changelog names it.
+  const [newest, setNewest] = useState<string | null>(null);
   const [later, setLater] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -38,7 +40,9 @@ export function UpdateBanner() {
       fetch('/changelog.json', { cache: 'no-store' })
         .then((r) => (r.ok ? (r.json() as Promise<{ releases: Release[] }>) : null))
         .then((j) => {
-          if (!cancelled && j?.releases) setNotes(newerThanBundled(j.releases));
+          if (cancelled || !j?.releases) return;
+          setNotes(newerThanBundled(j.releases));
+          setNewest(j.releases[0]?.version ?? null);
         })
         .catch(() => undefined)
         .finally(() => {
@@ -85,6 +89,8 @@ export function UpdateBanner() {
   }, []);
 
   const dialog = waiting !== null && !later;
+  // Named only when it really is a later version; a rebuild of the same one is just "an update".
+  const brings = newest && newest !== VERSION ? newest : null;
 
   // Escape is "Later".
   useEffect(() => {
@@ -111,7 +117,7 @@ export function UpdateBanner() {
           <View accessibilityLiveRegion="polite" style={[styles.pill, { backgroundColor: theme.text, shadowColor: theme.shadow }]}>
             <SymbolView name={{ ios: 'sparkles', android: 'auto_awesome', web: 'auto_awesome' }} size={16} tintColor={theme.textOnAccent} />
             <ThemedText type="smallSemi" style={{ color: theme.textOnAccent }} numberOfLines={1}>
-              A new version is ready
+              {brings ? `Version ${brings} is ready` : 'A new version is ready'}
             </ThemedText>
             <Button title="Update" compact loading={busy} onPress={update} style={styles.pillButton} />
           </View>
@@ -127,9 +133,9 @@ export function UpdateBanner() {
                 <SymbolView name={{ ios: 'sparkles', android: 'auto_awesome', web: 'auto_awesome' }} size={22} tintColor={theme.accentStrong} />
               </View>
               <View style={styles.cardTitles}>
-                <ThemedText type="serif">SnapClaim has an update</ThemedText>
+                <ThemedText type="serif">{brings ? `SnapClaim ${brings} is ready` : 'SnapClaim has an update'}</ThemedText>
                 <ThemedText type="small" themeColor="textMuted">
-                  It takes a second, and you stay signed in.
+                  {VERSION ? `You have version ${VERSION}. ` : ''}It takes a second, and you stay signed in.
                 </ThemedText>
               </View>
             </View>

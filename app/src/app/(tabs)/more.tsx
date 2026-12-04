@@ -6,7 +6,7 @@ import { StyleSheet, View } from 'react-native';
 
 import { Lifecycle } from '@/components/art';
 import { Button } from '@/components/button';
-import { CHANGELOG, ReleaseNotes } from '@/components/changelog';
+import { CHANGELOG, ReleaseNotes, VERSION } from '@/components/changelog';
 import { FieldGroup, PasswordField } from '@/components/field';
 import { Screen } from '@/components/screen';
 import { Fact, SettingsSection } from '@/components/settings-section';
@@ -87,6 +87,7 @@ export default function SettingsScreen() {
               />
             ) : null}
             <Fact label="Company" value={company ? `${company.name} · ${company.currency}` : ''} />
+            {VERSION ? <Fact label="App version" value={VERSION} /> : null}
           </View>
         </SettingsSection>
 
@@ -127,6 +128,11 @@ export default function SettingsScreen() {
           </View>
           <Presence visible={showNews} y={8}>
             <View style={[styles.loop, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+              {VERSION ? (
+                <ThemedText type="smallSemi" style={styles.onVersion}>
+                  You are on version {VERSION}.
+                </ThemedText>
+              ) : null}
               <ReleaseNotes releases={CHANGELOG.slice(0, 4)} />
             </View>
           </Presence>
@@ -191,5 +197,6 @@ const styles = StyleSheet.create({
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   loop: { padding: Spacing.three, paddingTop: Spacing.three + Spacing.one, borderRadius: Radius.medium, borderWidth: 1, gap: Spacing.three },
   loopNote: { textAlign: 'center' },
+  onVersion: { paddingBottom: Spacing.three },
   footer: { textAlign: 'center', paddingVertical: Spacing.five, paddingHorizontal: Spacing.three },
 });

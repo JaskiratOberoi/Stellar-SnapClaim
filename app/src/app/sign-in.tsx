@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { AuthFrame } from '@/components/auth-frame';
+import { VersionTag } from '@/components/changelog';
 import { Button } from '@/components/button';
 import { Field, PasswordField } from '@/components/field';
 import { InstallCard } from '@/components/install-card';
@@ -59,6 +60,9 @@ export default function SignInScreen() {
           Snap the bill. Clear the claim.
         </ThemedText>
       </Reveal>
+      <Reveal delay={400} y={6}>
+        <VersionTag style={styles.version} />
+      </Reveal>
 
       <Reveal delay={420} y={16} style={styles.form}>
         <Field
@@ -102,7 +106,8 @@ export default function SignInScreen() {
 
 const styles = StyleSheet.create({
   brand: { marginTop: Spacing.three },
-  tagline: { marginBottom: Spacing.four, fontSize: 19, lineHeight: 26 },
+  tagline: { marginBottom: Spacing.one, fontSize: 19, lineHeight: 26 },
+  version: { marginBottom: Spacing.four, textAlign: 'center' },
   form: { width: '100%', gap: Spacing.three },
   passwordBlock: { gap: Spacing.two },
   forgotOuter: { alignSelf: 'flex-end' },
