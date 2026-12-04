@@ -75,7 +75,7 @@ public static class Approvals
         await conn.ExecuteAsync("UPDATE app_user SET manager_id = @first WHERE id = @employeeId", new { employeeId, first = ids.Count > 0 ? ids[0] : (Guid?)null }, tx);
 
         var finished = 0;
-        var waiting = await conn.QueryAsync<Guid>("SELECT id FROM claim WHERE employee_id = @employeeId AND status = 'submitted' ORDER BY claim_no FOR UPDATE", new { employeeId }, tx);
+        var waiting = await conn.QueryAsync<Guid>("SELECT id FROM claim WHERE employee_id = @employeeId AND (status = 'submitted' OR offsite_status = 'requested') ORDER BY claim_no FOR UPDATE", new { employeeId }, tx);
         foreach (var claimId in waiting.ToList())
             if (await Reroute(conn, tx, claimId, employeeId, actorId)) finished++;
         return finished;
@@ -113,7 +113,8 @@ public static class Approvals
         if (added > 0 || done.Count == 0) return false;
 
         var last = done[^1];
-        await conn.ExecuteAsync("UPDATE claim SET status = 'approved', decided_by = @by, decided_at = now(), updated_at = now() WHERE id = @claimId", new { claimId, by = last.DecidedBy ?? last.ApproverId }, tx);
+        // For a day asked to be paid as offsite, this is also what gives it the offsite amount.
+        await conn.ExecuteAsync($"UPDATE claim SET status = 'approved', decided_by = @by, decided_at = now(), updated_at = now(), {Allowances.GrantSql} WHERE id = @claimId", new { claimId, by = last.DecidedBy ?? last.ApproverId }, tx);
         await conn.ExecuteAsync("INSERT INTO claim_event(claim_id, actor_id, action, note) VALUES (@claimId, @actorId, 'approved', 'The approvers changed and nobody else needs to approve this.')", new { claimId, actorId }, tx);
         return true;
     }
@@ -132,7 +133,7 @@ public static class Approvals
         // Claims submitted under an older order may still name them.
         var stragglers = (await conn.QueryAsync<(Guid id, Guid employee_id)>("""
             SELECT c.id, c.employee_id FROM claim c
-            WHERE c.status = 'submitted' AND EXISTS (SELECT 1 FROM claim_approval s WHERE s.claim_id = c.id AND s.status = 'pending' AND s.approver_id = @approverId)
+            WHERE (c.status = 'submitted' OR c.offsite_status = 'requested') AND EXISTS (SELECT 1 FROM claim_approval s WHERE s.claim_id = c.id AND s.status = 'pending' AND s.approver_id = @approverId)
             ORDER BY c.claim_no FOR UPDATE OF c
             """, new { approverId }, tx)).ToList();
         foreach (var (id, employeeId) in stragglers)

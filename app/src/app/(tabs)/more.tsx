@@ -75,7 +75,17 @@ export default function SettingsScreen() {
             {user.department ? <Fact label="Department" value={user.department} /> : null}
             <Fact label="Email" value={user.email} />
             <Fact label="Approvers" value={approversPhrase(user) ?? 'Nobody yet'} />
-            {user.daily_allowance ? <Fact label="Daily allowance" value={`${formatNumber(user.daily_allowance)} a day, ${user.da_sundays ? 'Sundays included' : 'not on Sundays'}`} /> : null}
+            {user.daily_allowance || user.daily_allowance_offsite ? (
+              <Fact
+                label="Daily allowance"
+                value={[
+                  user.daily_allowance ? `${formatNumber(user.daily_allowance)} a day at home, ${user.da_sundays ? 'Sundays included' : 'not on Sundays'}` : null,
+                  user.daily_allowance_offsite ? `${formatNumber(user.daily_allowance_offsite)} a day offsite` : null,
+                ]
+                  .filter(Boolean)
+                  .join('; ')}
+              />
+            ) : null}
             <Fact label="Company" value={company ? `${company.name} · ${company.currency}` : ''} />
           </View>
         </SettingsSection>

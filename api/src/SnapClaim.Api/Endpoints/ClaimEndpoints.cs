@@ -24,6 +24,19 @@ public static class ClaimEndpoints
         /// <summary>'expense' for a claim someone filed; 'allowance' for one day's daily allowance, which the server adds already approved.</summary>
         public string Kind { get; set; } = "expense";
         public bool IsAllowance => Kind == Allowances.Kind;
+        /// <summary>An allowance entry: what it is paid at, what it is worth at the home amount (null if the day has none), and the person's ask to have it paid as offsite.</summary>
+        public string Place { get; set; } = "home";
+        public decimal? AmountHome { get; set; }
+        public string? OffsiteStatus { get; set; }
+        public decimal? OffsiteAmount { get; set; }
+        public string? OffsiteNote { get; set; }
+        public string? OffsiteReply { get; set; }
+        /// <summary>A day waiting on its approvers to be paid as offsite. Until they decide it stays as it is.</summary>
+        public bool IsOffsiteAsk => IsAllowance && OffsiteStatus == "requested";
+        /// <summary>Waiting on an approver: a submitted claim, or a day asked to be paid as offsite.</summary>
+        public bool Open => Status == "submitted" || IsOffsiteAsk;
+        /// <summary>What the approver is being asked to approve.</summary>
+        public decimal AskedAmount => IsOffsiteAsk ? OffsiteAmount ?? Amount : Amount;
         public string EmployeeRole { get; set; } = "";
         public Guid EmployeeId { get; set; }
         public string EmployeeName { get; set; } = "";
@@ -78,7 +91,7 @@ public static class ClaimEndpoints
     }
 
     public const string ClaimSql = """
-        SELECT c.id, c.claim_no, c.kind, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department, e.role::text AS employee_role,
+        SELECT c.id, c.claim_no, c.kind, c.place, c.amount_home, c.offsite_status, c.offsite_amount, c.offsite_note, c.offsite_reply, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department, e.role::text AS employee_role,
                c.title, c.category_id, k.code AS category_code, k.name AS category_name, c.vendor, c.spent_on, c.period,
                c.currency, c.amount, c.tax_amount, c.notes, c.status::text AS status, c.policy_flags::text AS policy_flags,
                c.submitted_at, c.decided_by, d.full_name AS decided_by_name, c.decided_at, c.decision_note, c.cleared_at,
@@ -92,9 +105,12 @@ public static class ClaimEndpoints
         LEFT JOIN LATERAL (
             SELECT s.level, s.approver_id, a.full_name AS approver_name
             FROM claim_approval s JOIN app_user a ON a.id = s.approver_id
-            WHERE s.claim_id = c.id AND s.status = 'pending' AND c.status = 'submitted'
+            WHERE s.claim_id = c.id AND s.status = 'pending' AND (c.status = 'submitted' OR c.offsite_status = 'requested')
             ORDER BY s.level LIMIT 1) w ON true
         """;
+
+    /// <summary>Claims waiting on an approver: submitted ones, and days asked to be paid as offsite.</summary>
+    public const string OpenSql = "(c.status = 'submitted' OR c.offsite_status = 'requested')";
 
     /// <summary>Claims in which the caller is one of the approvers, at any level.</summary>
     public const string ApproverOf = "EXISTS (SELECT 1 FROM claim_approval s WHERE s.claim_id = c.id AND s.approver_id = @userId)";
@@ -102,6 +118,7 @@ public static class ClaimEndpoints
     public static object Shape(ClaimRow c) => new
     {
         id = c.Id, claim_no = c.ClaimNo, kind = c.Kind,
+        place = c.Place, amount_home = c.AmountHome, offsite_status = c.OffsiteStatus, offsite_amount = c.OffsiteAmount, offsite_note = c.OffsiteNote, offsite_reply = c.OffsiteReply,
         employee = new { id = c.EmployeeId, full_name = c.EmployeeName, employee_code = c.EmployeeCode, department = c.Department },
         title = c.Title,
         category = c.CategoryId is null ? null : new { id = c.CategoryId, code = c.CategoryCode, name = c.CategoryName },
@@ -228,7 +245,7 @@ public static class ClaimEndpoints
         {
             var me = Current.From(http.User);
             await using var conn = await db.Open();
-            var n = await conn.ExecuteAsync("UPDATE claim SET status = 'draft', submitted_at = NULL, updated_at = now() WHERE id = @id AND employee_id = @userId AND status = 'submitted'", new { id, userId = me.UserId });
+            var n = await conn.ExecuteAsync("UPDATE claim SET status = 'draft', submitted_at = NULL, updated_at = now() WHERE id = @id AND employee_id = @userId AND status = 'submitted' AND kind = 'expense'", new { id, userId = me.UserId });
             if (n == 0) throw ApiException.Conflict("not_withdrawable", "Only your own submitted claims can be withdrawn");
             await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id });
             await Event(conn, null, id, me.UserId, "withdrawn", null);
@@ -257,7 +274,13 @@ public static class ClaimEndpoints
             if (!MayRuleOnAllowance(me, claim)) throw ApiException.Forbidden("Only an administrator can un-approve a day's allowance");
             if (claim.Status != "approved")
                 throw ApiException.Conflict("not_approved", claim.Status == "cleared" ? "This day was already cleared when the month was closed" : "This day's allowance is not approved");
-            await conn.ExecuteAsync("UPDATE claim SET status = 'rejected', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now() WHERE id = @id", new { id, userId = me.UserId, note }, tx);
+            // An ask to have the day paid as offsite goes with it; a day already paid as offsite keeps that for when it is approved again.
+            await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id AND status = 'pending'", new { id }, tx);
+            await conn.ExecuteAsync("""
+                UPDATE claim SET status = 'rejected', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now(),
+                                 offsite_status = CASE WHEN offsite_status = 'requested' THEN NULL ELSE offsite_status END
+                WHERE id = @id
+                """, new { id, userId = me.UserId, note }, tx);
             await Event(conn, tx, id, me.UserId, "unapproved", note);
             await Audit.Log(conn, tx, http, me, "allowance.unapprove", "claim", id, $"Un-approved {claim.EmployeeName}'s daily allowance for {claim.SpentOn:d MMM yyyy} ({claim.Amount:0.##})", new { note, day = claim.SpentOn });
             await tx.CommitAsync();
@@ -272,7 +295,7 @@ public static class ClaimEndpoints
             await using var tx = await conn.BeginTransactionAsync();
             var claim = await Load(conn, me, id, tx, forUpdate: true);
             if (!MayRuleOnAllowance(me, claim)) throw ApiException.Forbidden("Only an administrator can approve a day's allowance again");
-            if (claim.Status != "rejected") throw ApiException.Conflict("not_unapproved", "This day's allowance is not un-approved");
+            if (claim.Status != "rejected" || claim.AmountHome is null) throw ApiException.Conflict("not_unapproved", "This day's allowance is not un-approved");
             await conn.ExecuteAsync("UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = NULL, updated_at = now() WHERE id = @id", new { id, userId = me.UserId }, tx);
             await Event(conn, tx, id, me.UserId, "approved", "Daily allowance approved again.");
             await Audit.Log(conn, tx, http, me, "allowance.reapprove", "claim", id, $"Approved {claim.EmployeeName}'s daily allowance for {claim.SpentOn:d MMM yyyy} again ({claim.Amount:0.##})", new { day = claim.SpentOn });
@@ -360,7 +383,7 @@ public static class ClaimEndpoints
         var own = claim.EmployeeId == me.UserId;
         // A daily allowance entry is nobody's to edit, submit or delete; an administrator un-approves the day or approves it again.
         var ownEditable = own && !claim.IsAllowance && (claim.Status is "draft" or "rejected");
-        var decides = claim.Status == "submitted" && me.MayDecide(claim.EmployeeId, claim.WaitingOn);
+        var decides = claim.Open && me.MayDecide(claim.EmployeeId, claim.WaitingOn);
         var rules = MayRuleOnAllowance(me, claim);
         var lines = await conn.QueryAsync<LineRow>("SELECT id, description, quantity, unit_price, amount FROM claim_line WHERE claim_id = @id ORDER BY sort_order", new { id = claim.Id });
         var receipts = await conn.QueryAsync<ReceiptEndpoints.ReceiptRow>(ReceiptEndpoints.ReceiptSql + " WHERE claim_id = @id ORDER BY created_at", new { id = claim.Id });
@@ -380,13 +403,13 @@ public static class ClaimEndpoints
             events,
             permissions = new
             {
-                can_edit = ownEditable || decides,
+                can_edit = ownEditable || (decides && !claim.IsAllowance),
                 can_submit = ownEditable,
-                can_withdraw = own && claim.Status == "submitted",
+                can_withdraw = own && claim.Status == "submitted" && !claim.IsAllowance,
                 can_delete = ownEditable,
                 can_decide = decides,
                 can_unapprove = rules && claim.Status == "approved",
-                can_reapprove = rules && claim.Status == "rejected",
+                can_reapprove = rules && claim.Status == "rejected" && claim.AmountHome is not null,
             },
         };
     }

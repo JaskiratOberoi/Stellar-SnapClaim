@@ -348,6 +348,65 @@ assert.equal(back.data.claim.status, 'approved');
 assert.equal((await call('POST', `/api/v1/claims/${aDay.id}/reapprove`, { token: director.access_token })).status, 409);
 log('An administrator un-approved one day and approved it again; the person and their approver cannot, and the day is not added twice');
 
+// Two amounts. Every day starts at the home amount; the person says which days they were offsite, and their approver decides.
+const own = (method, path, body) => call(method, path, { token: paid.access_token, body });
+const ask = (day, note) => own('POST', '/api/v1/allowance/offsite', { day, note });
+const myDay = async (day) => (await own('GET', `/api/v1/allowance/?period=${day.slice(0, 7)}`)).data.days.find((d) => d.day === day);
+const decideDay = (token, claimId, decision, note = null) => call('POST', '/api/v1/approvals/decide', { token, body: { claim_ids: [claimId], decision, note } });
+const [visit, refused, direct] = [workdays[1], workdays[2], workdays[3]];
+assert.equal((await ask(visit, 'Pune client visit')).status, 409, 'with no offsite amount set, a day cannot be asked for');
+const twoAmounts = await savePaid({ daily_allowance: 250, da_sundays: false, da_from: weekAgo, daily_allowance_offsite: 600 });
+assert.deepEqual([twoAmounts.data.daily_allowance, twoAmounts.data.daily_allowance_offsite, twoAmounts.data.da_from], [250, 600, weekAgo], 'adding an offsite amount leaves the start date alone');
+assert.equal((await ask(visit, '  ')).status, 400, 'the ask must say where they went');
+assert.equal((await ask(dayBefore(serverToday, -1), 'Tomorrow')).status, 400, 'a day that has not come cannot be asked for');
+const asked = await ask(visit, 'Pune client visit');
+assert.equal(asked.status, 200, JSON.stringify(asked.data));
+let day = asked.data.days.find((d) => d.day === visit);
+assert.deepEqual([day.status, day.place, day.amount, day.offsite_status, day.offsite_amount, day.waiting_on_name], ['approved', 'home', 250, 'requested', 600, manager.user.full_name], 'until it is approved the day stays at the home amount');
+assert.equal((await ask(visit, 'Again')).status, 409, 'a day is asked for once');
+const waitingDay = (await call('GET', '/api/v1/approvals/', { token: manager.access_token })).data.items.find((c) => c.id === day.claim_id);
+assert.deepEqual([waitingDay?.kind, waitingDay?.offsite_note, waitingDay?.offsite_amount], ['allowance', 'Pune client visit', 600], 'the ask is in the approver\'s queue');
+assert.deepEqual((await decideDay(manager.access_token, day.claim_id, 'approve')).data.decided, [day.claim_id]);
+day = await myDay(visit);
+assert.deepEqual([day.status, day.place, day.amount, day.offsite_status], ['approved', 'offsite', 600, 'approved'], 'approved, the day takes the offsite amount');
+const offsiteRow = (await call('GET', `/api/v1/months/${visit.slice(0, 7)}/export/${paidId}`, { token: director.access_token })).data.rows.find((r) => r.spent_on === visit);
+assert.deepEqual([offsiteRow.title, offsiteRow.vendor, offsiteRow.amount], ['Daily allowance, offsite', 'Pune client visit', 600], 'the export names the day as offsite and says where');
+log(`Asked for ${visit} as an offsite day: it stayed at 250 until the approver approved it, then became 600`);
+
+// Refused, the day stays at the home amount and can be asked for again or the ask taken back.
+day = (await ask(refused, 'Office in Noida')).data.days.find((d) => d.day === refused);
+assert.deepEqual((await decideDay(manager.access_token, day.claim_id, 'reject', 'Noida is the home region')).data.decided, [day.claim_id]);
+day = await myDay(refused);
+assert.deepEqual([day.status, day.place, day.amount, day.offsite_status, day.offsite_reply], ['approved', 'home', 250, 'rejected', 'Noida is the home region']);
+assert.equal((await ask(refused, 'It was Gurugram')).status, 200, 'a refused day can be asked for again');
+assert.equal((await own('POST', '/api/v1/allowance/offsite/cancel', { day: refused })).status, 200);
+day = await myDay(refused);
+assert.deepEqual([day.status, day.amount, day.offsite_status], ['approved', 250, null], 'taking the ask back leaves the day as it was');
+assert.equal((await call('GET', '/api/v1/approvals/', { token: manager.access_token })).data.items.some((c) => c.id === day.claim_id), false);
+
+// A Sunday that is not paid has no entry; an external visit that day gets one once it is approved.
+const sunday = lastEight.find(isSunday);
+assert.equal(await myDay(sunday), undefined);
+day = (await ask(sunday, 'Trade fair in Jaipur')).data.days.find((d) => d.day === sunday);
+assert.deepEqual([day.status, day.place, day.amount_home], ['submitted', 'offsite', null], 'the Sunday waits for approval and is not payable yet');
+await decideDay(manager.access_token, day.claim_id, 'approve');
+day = await myDay(sunday);
+assert.deepEqual([day.status, day.place, day.amount], ['approved', 'offsite', 600], 'approved, the Sunday is paid at the offsite amount');
+
+// An administrator sets a day directly, either way, with no approval.
+const setDay = (who, body) => call('POST', `/api/v1/admin/users/${paidId}/allowance/day`, { token: who, body });
+assert.equal((await setDay(manager.access_token, { day: direct, place: 'offsite' })).status, 403, 'an approver cannot set a day directly');
+const setOffsite = await setDay(director.access_token, { day: direct, place: 'offsite', note: 'Site audit' });
+assert.equal(setOffsite.status, 200, JSON.stringify(setOffsite.data));
+assert.deepEqual(((d) => [d.place, d.amount, d.levels])(setOffsite.data.days.find((d) => d.day === direct)), ['offsite', 600, 0]);
+for (const back of [direct, visit]) {
+  const home = await setDay(director.access_token, { day: back, place: 'home' });
+  assert.deepEqual(((d) => [d.place, d.amount])(home.data.days.find((d) => d.day === back)), ['home', 250], 'set back to home, the day is worth the home amount again');
+}
+assert.equal((await setDay(director.access_token, { day: sunday, place: 'home' })).status, 200);
+assert.equal(await myDay(sunday), undefined, 'an offsite Sunday set back to home has no allowance left, so it goes');
+log('A refused ask leaves the day at the home amount; an unpaid Sunday is paid once approved as offsite; an administrator sets days directly');
+
 // Sundays, the amount, and what an older copy of the app sends.
 const sundaysOn = await savePaid({ daily_allowance: 250, da_sundays: true, da_from: weekAgo });
 assert.equal(sundaysOn.data.da_from, serverToday, 'a change of rule applies from today unless a start date is named');

@@ -6,7 +6,7 @@ import { StyleSheet, useWindowDimensions, View } from 'react-native';
 import { ReceiptArt } from '@/components/art';
 import { Button } from '@/components/button';
 import { Chip } from '@/components/chip';
-import { AllowanceGrid } from '@/components/allowance-grid';
+import { AllowanceCalendar, useAllowanceMonth } from '@/components/allowance-days';
 import { InstallCard } from '@/components/install-card';
 import { ClaimRow } from '@/components/claim-row';
 import { GroupCard } from '@/components/group-card';
@@ -51,9 +51,15 @@ export default function TodayScreen() {
   // The daily allowance is not a claim the person files, so it has a card of its own and stays out of the counts and the cap.
   const items = everything.filter((c) => c.kind !== 'allowance');
   const period = currentPeriod();
-  const allowance = everything.filter((c) => c.kind === 'allowance' && c.period === period);
-  const allowancePaid = allowance.filter((c) => c.status === 'approved' || c.status === 'cleared');
-  const allowanceTotal = allowancePaid.reduce((s, c) => s + c.amount, 0);
+  const allowance = useAllowanceMonth(null);
+  const reloadAllowance = allowance.reload;
+  useFocusEffect(
+    useCallback(() => {
+      reloadAllowance();
+    }, [reloadAllowance]),
+  );
+  // Shown to anyone who has an allowance, or has days on the sheet from when they did.
+  const hasAllowance = !!allowance.data && (!!allowance.data.daily_allowance || !!allowance.data.daily_allowance_offsite || allowance.data.days.length > 0 || allowance.period !== period);
   const monthItems = items.filter((c) => c.period === period);
   const live = monthItems.filter((c) => c.status !== 'rejected' && c.status !== 'draft');
   const total = live.reduce((s, c) => s + c.amount, 0);
@@ -212,21 +218,18 @@ export default function TodayScreen() {
             </Reveal>
           );
         })}
-        {allowance.length > 0 && filter === 'all' ? (
+        {hasAllowance && allowance.data && filter === 'all' ? (
           <Reveal y={10} delay={groups.length * 60} style={styles.group}>
             <GroupCard
               tone="blue"
               icon={{ ios: 'calendar', android: 'calendar_today', web: 'calendar_today' }}
-              kicker={pluralise(allowancePaid.length, 'day')}
+              kicker={pluralise(allowance.data.paid_days, 'day')}
               title="Daily allowance"
-              subtitle={`${formatMoney(allowanceTotal, currency)} this month`}>
+              subtitle={[allowance.data.daily_allowance ? `${formatMoney(allowance.data.daily_allowance, currency)} at home` : null, allowance.data.daily_allowance_offsite ? `${formatMoney(allowance.data.daily_allowance_offsite, currency)} offsite` : null]
+                .filter(Boolean)
+                .join(', ')}>
               <View style={styles.allowance}>
-                <AllowanceGrid
-                  period={period}
-                  today={toIso(new Date())}
-                  days={allowance.map((c) => ({ day: c.spent_on, claim_id: c.id, status: c.status, amount: c.amount }))}
-                  onPressDay={(d) => router.push({ pathname: '/claim/[id]', params: { id: d.claim_id } })}
-                />
+                <AllowanceCalendar month={allowance} currency={currency} />
               </View>
             </GroupCard>
           </Reveal>

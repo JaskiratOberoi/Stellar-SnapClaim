@@ -154,6 +154,7 @@ ClaimEndpoints.Map(api);
 ApprovalEndpoints.Map(api);
 ReportEndpoints.Map(api);
 AdminEndpoints.Map(api);
+AllowanceEndpoints.Map(api);
 AuditEndpoints.Map(api);
 
 // ---- startup work ----------------------------------------------------------

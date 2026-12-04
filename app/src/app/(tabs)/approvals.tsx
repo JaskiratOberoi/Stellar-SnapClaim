@@ -58,7 +58,9 @@ export default function ApprovalsScreen() {
   // ...and, for the super admin only, claims waiting at someone else's level, where they may step in.
   const others = shown.filter((c) => !yours(c));
   const chosen = shown.filter((c) => selected.has(c.id));
-  const chosenAmount = chosen.reduce((s, c) => s + c.amount, 0);
+  // What the approver is asked to approve: for a day asked to be paid as offsite, the offsite amount, not what the day is paid at now.
+  const worth = (c: Claim) => (c.kind === 'allowance' && c.offsite_status === 'requested' ? (c.offsite_amount ?? c.amount) : c.amount);
+  const chosenAmount = chosen.reduce((s, c) => s + worth(c), 0);
   const allTicked = items.length > 0 && items.every((c) => selected.has(c.id));
   const tickAll = () =>
     setSelected((prev) => {
@@ -159,7 +161,7 @@ export default function ApprovalsScreen() {
           icon={STATUS_ICON.submitted}
           kicker={pluralise(items.length, 'claim')}
           title={onlyFlagged ? 'Flagged' : 'Submitted'}
-          subtitle={items.length ? `${formatMoney(items.reduce((s, c) => s + c.amount, 0), currency)} in total` : undefined}
+          subtitle={items.length ? `${formatMoney(items.reduce((s, c) => s + worth(c), 0), currency)} in total` : undefined}
           trailing={
             items.length ? (
               <GuideTarget id="queue">

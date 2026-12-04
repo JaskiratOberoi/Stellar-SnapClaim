@@ -29,6 +29,12 @@ const EVENT_LABEL: Record<string, string> = {
   withdrawn: 'Withdrawn to draft',
   level_approved: 'Approved, sent on',
   unapproved: 'Un-approved',
+  offsite_asked: 'Asked for an offsite day',
+  offsite_withdrawn: 'Took the ask back',
+  offsite_approved: 'Offsite approved',
+  offsite_rejected: 'Offsite not approved',
+  offsite_set: 'Set to an offsite day',
+  home_set: 'Set back to the home amount',
   approved: 'Approved',
   rejected: 'Rejected',
   cleared: 'Cleared at month-end',
@@ -79,6 +85,9 @@ export default function ClaimDetailScreen() {
   const canDecide = p.can_decide;
   // One day's daily allowance: nothing to edit or attach; an administrator may take the day off or put it back.
   const allowance = claim.kind === 'allowance';
+  // A day asked to be paid as offsite is with its approvers while staying approved at the home amount.
+  const asked = allowance && claim.offsite_status === 'requested';
+  const open = claim.status === 'submitted' || asked;
   // The approvers this claim passes through, in order, and where it is among them.
   const approvals = data.approvals ?? [];
   const levels = approvals.length;
@@ -96,7 +105,7 @@ export default function ClaimDetailScreen() {
           : `You are the last of ${levels} approvers: your approval approves the claim.`;
 
   return (
-    <Screen title={claim.title} subtitle={`Claim #${claim.claim_no}${mine ? '' : ` · ${claim.employee.full_name}`}`} back scroll>
+    <Screen title={allowance && (asked || claim.place === 'offsite') ? 'Daily allowance, offsite' : claim.title} subtitle={`Claim #${claim.claim_no}${mine ? '' : ` · ${claim.employee.full_name}`}`} back scroll>
       <>
         {sent === '1' && claim.status === 'submitted' ? (
           <Reveal y={8} delay={120}>
@@ -133,16 +142,20 @@ export default function ClaimDetailScreen() {
           {claim.tax_amount > 0 ? <Meta label="Tax included" value={formatMoney(claim.tax_amount, claim.currency)} /> : null}
           {!mine ? <Meta label="Employee" value={[claim.employee.full_name, claim.employee.employee_code, claim.employee.department].filter(Boolean).join(' · ')} /> : null}
           {claim.notes ? <Meta label="Notes" value={claim.notes} /> : null}
+          {allowance ? <Meta label="Paid at" value={claim.place === 'offsite' && !asked ? 'The offsite amount' : claim.amount_home == null ? 'Nothing yet' : 'The home amount'} /> : null}
+          {allowance && claim.offsite_note ? <Meta label="Where" value={claim.offsite_note} /> : null}
+          {asked ? <Meta label="Asked for" value={`${formatMoney(claim.offsite_amount ?? 0, claim.currency)} as an offsite day`} /> : null}
+          {allowance && claim.offsite_status === 'rejected' && claim.offsite_reply ? <Meta label="Offsite not approved" value={claim.offsite_reply} /> : null}
           {claim.decision_note ? <Meta label={claim.status === 'rejected' ? (allowance ? 'Un-approved because' : 'Rejected because') : 'Approver note'} value={`${claim.decision_note} — ${claim.decided_by_name ?? ''}`} /> : null}
         </Card>
         </Reveal>
 
         {claim.status !== 'draft' && levels > 0 ? (
           <>
-            <SectionTitle>{levels > 1 ? `Approval, ${levels} levels` : 'Approval'}</SectionTitle>
+            <SectionTitle>{allowance ? 'Offsite approval' : levels > 1 ? `Approval, ${levels} levels` : 'Approval'}</SectionTitle>
             <Card style={styles.steps}>
               {approvals.map((a, i) => {
-                const current = claim.status === 'submitted' && a.level === at;
+                const current = open && a.level === at;
                 const ink = a.status === 'approved' ? theme.success : a.status === 'rejected' ? theme.danger : current ? theme.warning : theme.textMuted;
                 const ground = a.status === 'approved' ? theme.successSoft : a.status === 'rejected' ? theme.dangerSoft : current ? theme.warningSoft : theme.backgroundElement;
                 const when = a.decided_at ? formatDateTime(a.decided_at) : '';
@@ -153,7 +166,7 @@ export default function ClaimDetailScreen() {
                       ? `Rejected ${when}${a.decided_by_name ? `, by ${a.decided_by_name} for them` : ''}`
                       : current
                         ? a.approver_id === user?.id ? 'Waiting on you now' : 'Waiting on them now'
-                        : claim.status === 'submitted'
+                        : open
                           ? `After level ${a.level - 1}`
                           : 'Not reached';
                 return (
@@ -187,7 +200,7 @@ export default function ClaimDetailScreen() {
               })}
             </Card>
           </>
-        ) : claim.status === 'submitted' ? (
+        ) : open ? (
           <ThemedText type="small" themeColor="textSecondary" style={styles.hint}>
             No approver is set for {mine ? 'you' : claim.employee.full_name}, so this waits for the super admin.
           </ThemedText>
@@ -204,7 +217,13 @@ export default function ClaimDetailScreen() {
           <ThemedText type="small" themeColor="textSecondary" style={styles.hint}>
             {claim.status === 'rejected'
               ? 'This day is on the sheet but not paid.'
-              : 'The daily allowance goes on the sheet by itself each day, already approved. It needs no receipt.'}
+              : asked
+                ? claim.amount_home == null
+                  ? 'This day has no home allowance, so it is paid only once the offsite ask is approved.'
+                  : `Until the offsite ask is approved, this day stays at the home amount, ${formatMoney(claim.amount, claim.currency)}.`
+                : claim.place === 'offsite'
+                  ? 'This day is paid at the offsite amount. It needs no receipt.'
+                  : 'The daily allowance goes on the sheet by itself each day, already approved. It needs no receipt.'}
           </ThemedText>
         ) : (
           <SectionTitle>Receipts</SectionTitle>

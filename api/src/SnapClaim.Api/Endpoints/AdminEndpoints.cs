@@ -10,13 +10,14 @@ public static class AdminEndpoints
 {
     /// <summary>ApproverIds is who approves this person's claims, in order. ManagerId is what older copies of the app send: the first approver only.</summary>
     /// <para>
-    /// DailyAllowance is the amount per day: 0 turns it off, and leaving it out
-    /// leaves it as it is (older copies of the app do not send it). DaSundays
-    /// says whether Sundays are paid; DaFrom is the first day the settings
-    /// apply to, today if not given.
+    /// DailyAllowance is the amount for a day at HQ or in the home region, and
+    /// DailyAllowanceOffsite the amount for a day offsite: 0 turns either off,
+    /// and leaving one out leaves it as it is (older copies of the app do not
+    /// send them). DaSundays says whether Sundays are paid; DaFrom is the first
+    /// day the settings apply to, today if not given.
     /// </para>
     public sealed record UserInput(string Email, string FullName, string Role, Guid? ManagerId, string? EmployeeCode, string? Department, string? Password, bool? IsActive, List<Guid>? ApproverIds,
-        decimal? DailyAllowance, bool? DaSundays, DateOnly? DaFrom);
+        decimal? DailyAllowance, bool? DaSundays, DateOnly? DaFrom, decimal? DailyAllowanceOffsite);
     public sealed record ResetPasswordRequest(string NewPassword);
     public sealed record CategoryInput(string Code, string Name, string? Icon, int? SortOrder, bool? IsActive);
     public sealed record RuleInput(Guid? CategoryId, decimal? MaxPerClaim, decimal? MaxPerMonth, decimal? ReceiptRequiredAbove, int? MaxDaysToSubmit, string? Notes);
@@ -52,13 +53,13 @@ public static class AdminEndpoints
                 throw ApiException.Conflict("email_taken", "A user with this email already exists");
             await using var tx = await conn.BeginTransactionAsync();
             var id = await conn.ExecuteScalarAsync<Guid>("""
-                INSERT INTO app_user(company_id, email, full_name, employee_code, department, password_hash, role, daily_allowance, da_sundays, da_from)
-                VALUES (@companyId, @email, @name, @code, @dept, @hash, @role::user_role, @allowance, @sundays, @from) RETURNING id
+                INSERT INTO app_user(company_id, email, full_name, employee_code, department, password_hash, role, daily_allowance, daily_allowance_offsite, da_sundays, da_from)
+                VALUES (@companyId, @email, @name, @code, @dept, @hash, @role::user_role, @allowance, @offsite, @sundays, @from) RETURNING id
                 """, new { companyId = me.CompanyId, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), hash = Bootstrap.Hash(input.Password!), role = input.Role,
-                           allowance = allowance.DailyAllowance, sundays = allowance.DaSundays, from = allowance.DaFrom }, tx);
+                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom }, tx);
             await Approvals.Save(conn, tx, id, chain, me.UserId);
             await Audit.Log(conn, tx, http, me, "user.create", "user", id, $"Added {input.FullName.Trim()} ({input.Email.Trim()}) as {input.Role}{(allowance.On ? $", daily allowance {allowance.DailyAllowance:0.##}" : "")}",
-                new { input.Role, approver_ids = chain, input.EmployeeCode, input.Department, daily_allowance = allowance.DailyAllowance, da_sundays = allowance.DaSundays, da_from = allowance.DaFrom });
+                new { input.Role, approver_ids = chain, input.EmployeeCode, input.Department, daily_allowance = allowance.DailyAllowance, daily_allowance_offsite = allowance.DailyAllowanceOffsite, da_sundays = allowance.DaSundays, da_from = allowance.DaFrom });
             await tx.CommitAsync();
             // Their first days go on the sheet now rather than at the clock's next round.
             if (allowance.On) await Allowances.Fill(conn, id);
@@ -86,7 +87,7 @@ public static class AdminEndpoints
             var stopsApproving = existing.IsActive && existing.Role != Roles.Employee && (input.IsActive == false || input.Role == Roles.Employee);
             var before = await Allowances.Of(conn, id);
             var allowance = await AllowanceFor(conn, me.CompanyId, input, before, reactivated: !existing.IsActive && input.IsActive == true);
-            var allowanceChanged = allowance.DailyAllowance != before.DailyAllowance || allowance.DaSundays != before.DaSundays || allowance.DaFrom != before.DaFrom;
+            var allowanceChanged = allowance.DailyAllowance != before.DailyAllowance || allowance.DailyAllowanceOffsite != before.DailyAllowanceOffsite || allowance.DaSundays != before.DaSundays || allowance.DaFrom != before.DaFrom;
             // Before the settings change, the days owed under the old ones go on the sheet, so moving the start date forward drops none.
             if (allowanceChanged && existing.IsActive) await Allowances.Fill(conn, id);
 
@@ -94,45 +95,21 @@ public static class AdminEndpoints
             await conn.ExecuteAsync("""
                 UPDATE app_user SET email = @email, full_name = @name, employee_code = @code, department = @dept, role = @role::user_role,
                                     is_active = coalesce(@isActive, is_active), session_version = session_version + @bump,
-                                    daily_allowance = @allowance, da_sundays = @sundays, da_from = @from, updated_at = now()
+                                    daily_allowance = @allowance, daily_allowance_offsite = @offsite, da_sundays = @sundays, da_from = @from, updated_at = now()
                 WHERE id = @id
                 """, new { id, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), role = input.Role, input.IsActive, bump = roleChanged ? 1 : 0,
-                           allowance = allowance.DailyAllowance, sundays = allowance.DaSundays, from = allowance.DaFrom }, tx);
+                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom }, tx);
             // Claims still waiting move onto the new order; any that now need nobody else are approved.
             var finished = chainChanged ? await Approvals.Save(conn, tx, id, chain, me.UserId) : 0;
             if (stopsApproving) finished += await Approvals.Unseat(conn, tx, id, me.UserId);
             await Audit.Log(conn, tx, http, me, input.IsActive == false && existing.IsActive ? "user.deactivate" : "user.update", "user", id,
-                $"Updated {input.FullName.Trim()}: {input.Role}{(input.IsActive == false ? ", inactive" : "")}{(existing.Role != input.Role ? $" (was {existing.Role})" : "")}{(chainChanged ? ", approvers changed" : "")}{(allowanceChanged ? allowance.On ? $", daily allowance {allowance.DailyAllowance:0.##}{(allowance.DaSundays ? " with Sundays" : "")} from {allowance.DaFrom:d MMM yyyy}" : ", daily allowance off" : "")}{(finished > 0 ? $"; {finished} waiting claim(s) needed nobody else and are approved" : "")}",
+                $"Updated {input.FullName.Trim()}: {input.Role}{(input.IsActive == false ? ", inactive" : "")}{(existing.Role != input.Role ? $" (was {existing.Role})" : "")}{(chainChanged ? ", approvers changed" : "")}{(allowanceChanged ? allowance.Any ? $", daily allowance {allowance.DailyAllowance ?? 0:0.##} at home and {allowance.DailyAllowanceOffsite ?? 0:0.##} offsite{(allowance.DaSundays ? ", Sundays paid" : "")}, from {allowance.DaFrom:d MMM yyyy}" : ", daily allowance off" : "")}{(finished > 0 ? $"; {finished} waiting claim(s) needed nobody else and are approved" : "")}",
                 new { input.Role, approver_ids = chain, approvers_changed = chainChanged, input.IsActive, previous_role = existing.Role, claims_approved = finished,
-                      daily_allowance = allowance.DailyAllowance, da_sundays = allowance.DaSundays, da_from = allowance.DaFrom });
+                      daily_allowance = allowance.DailyAllowance, daily_allowance_offsite = allowance.DailyAllowanceOffsite, da_sundays = allowance.DaSundays, da_from = allowance.DaFrom });
             await tx.CommitAsync();
             if (allowance.On) await Allowances.Fill(conn, id);
             var row = await conn.QuerySingleAsync<AuthEndpoints.UserRow>(AuthEndpoints.UserSql + " WHERE u.id = @id", new { id });
             return Results.Ok(AuthEndpoints.Profile(row));
-        });
-
-        // One person's daily allowance for a month: the settings, and each day that has an entry, for the calendar under People.
-        people.MapGet("/users/{id:guid}/allowance", async (Guid id, string? period, HttpContext http, Db db) =>
-        {
-            var me = Current.From(http.User);
-            await using var conn = await db.Open();
-            var role = await conn.ExecuteScalarAsync<string?>("SELECT role::text FROM app_user WHERE id = @id AND company_id = @companyId", new { id, companyId = me.CompanyId })
-                ?? throw ApiException.NotFound("User");
-            var today = await Allowances.Today(conn, me.CompanyId);
-            period ??= today.ToString("yyyy-MM");
-            if (!System.Text.RegularExpressions.Regex.IsMatch(period, @"^\d{4}-(0[1-9]|1[0-2])$")) throw ApiException.Validation("period must be YYYY-MM");
-            var settings = await Allowances.Of(conn, id);
-            var days = await Allowances.Month(conn, id, period);
-            return Results.Ok(new
-            {
-                period, today,
-                daily_allowance = settings.On ? settings.DailyAllowance : null, da_sundays = settings.DaSundays, da_from = settings.On ? settings.DaFrom : null,
-                // Whether the caller may un-approve a day or approve it again.
-                can_rule = me.MayAssign(role),
-                days = days.Select(d => new { day = d.Date, claim_id = d.ClaimId, status = d.Status, amount = d.Amount }),
-                paid_days = days.Count(d => d.Status is "approved" or "cleared"),
-                paid_total = days.Where(d => d.Status is "approved" or "cleared").Sum(d => d.Amount),
-            });
         });
 
         people.MapPost("/users/{id:guid}/reset-password", async (Guid id, ResetPasswordRequest req, HttpContext http, Db db) =>
@@ -226,19 +203,21 @@ public static class AdminEndpoints
     /// </summary>
     private static async Task<Allowances.Settings> AllowanceFor(Npgsql.NpgsqlConnection conn, Guid companyId, UserInput input, Allowances.Settings before, bool reactivated)
     {
-        if (input.DailyAllowance is < 0) throw ApiException.Validation("The daily allowance cannot be negative");
-        if (input.DailyAllowance > Allowances.Most) throw ApiException.Validation($"The daily allowance cannot be more than {Allowances.Most:N0}");
+        if (input.DailyAllowance is < 0 || input.DailyAllowanceOffsite is < 0) throw ApiException.Validation("The daily allowance cannot be negative");
+        if (input.DailyAllowance > Allowances.Most || input.DailyAllowanceOffsite > Allowances.Most) throw ApiException.Validation($"The daily allowance cannot be more than {Allowances.Most:N0}");
         var amount = input.DailyAllowance ?? before.DailyAllowance ?? 0;
+        var offsite = input.DailyAllowanceOffsite ?? before.DailyAllowanceOffsite ?? 0;
         var sundays = input.DaSundays ?? before.DaSundays;
-        if (amount <= 0) return new Allowances.Settings { DailyAllowance = null, DaSundays = sundays, DaFrom = null };
+        if (amount <= 0 && offsite <= 0) return new Allowances.Settings { DailyAllowance = null, DailyAllowanceOffsite = null, DaSundays = sundays, DaFrom = null };
 
         var today = await Allowances.Today(conn, companyId);
-        var restarted = !before.On || amount != before.DailyAllowance || sundays != before.DaSundays || reactivated;
+        // The start date is about the days the clock adds, so only the home amount and the Sunday rule move it; a new offsite amount just applies to days marked from now on.
+        var restarted = !before.Any || reactivated || (amount > 0 && (amount != (before.DailyAllowance ?? 0) || sundays != before.DaSundays));
         var named = input.DaFrom is { } d && d != before.DaFrom ? d : (DateOnly?)null;
         var from = named ?? (restarted ? today : before.DaFrom ?? today);
         if (from != before.DaFrom && from < today.AddDays(-Allowances.MostDaysBack))
             throw ApiException.Validation($"The daily allowance can start at most {Allowances.MostDaysBack} days back");
-        return new Allowances.Settings { DailyAllowance = amount, DaSundays = sundays, DaFrom = from };
+        return new Allowances.Settings { DailyAllowance = amount > 0 ? amount : null, DailyAllowanceOffsite = offsite > 0 ? offsite : null, DaSundays = sundays, DaFrom = from };
     }
 
     private static void ValidateCategory(CategoryInput input)

@@ -42,8 +42,11 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
           : null;
   // A day's allowance is its date and nothing else: it has no vendor and needs no receipt.
   const allowance = claim.kind === 'allowance';
+  // In an approver's queue it is a day someone asks to have paid as offsite: say where they went, and show the amount asked for.
+  const asked = allowance && claim.offsite_status === 'requested';
+  const offsite = allowance && (asked || claim.place === 'offsite');
   const meta = (allowance
-    ? [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), 'Added automatically']
+    ? [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), offsite ? claim.offsite_note : 'Added automatically']
     : [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), claim.category?.name ?? 'Uncategorised', claim.vendor, claim.receipt_count === 0 ? 'No receipt' : null]
   )
     .filter(Boolean)
@@ -69,7 +72,7 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
         ) : null}
         <View style={styles.main}>
           <ThemedText type="medium" numberOfLines={1}>
-            {claim.title}
+            {offsite ? 'Daily allowance, offsite' : claim.title}
           </ThemedText>
           <ThemedText type="small" themeColor="textMuted" numberOfLines={1}>
             {meta}
@@ -90,7 +93,7 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
         </View>
         <View style={styles.side}>
           <ThemedText style={styles.amount} numberOfLines={1}>
-            {formatMoney(claim.amount, claim.currency)}
+            {formatMoney(asked ? (claim.offsite_amount ?? claim.amount) : claim.amount, claim.currency)}
           </ThemedText>
           {showStatus ? (
             <StatusBadge status={claim.status} />

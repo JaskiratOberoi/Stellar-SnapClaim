@@ -38,8 +38,9 @@ export type User = {
   manager_name?: string | null;
   /** Who approves this person's claims, in order. A claim is approved once each of them has approved it. */
   approvers?: { id: string; full_name: string }[];
-  /** The daily allowance, if the person has one: the amount per day, whether Sundays are paid, and the first day it applies to (YYYY-MM-DD). */
+  /** The daily allowance, if the person has one: the amount for a day at HQ or in the home region, the amount for a day offsite, whether Sundays are paid, and the first day it applies to (YYYY-MM-DD). */
   daily_allowance?: number | null;
+  daily_allowance_offsite?: number | null;
   da_sundays?: boolean;
   da_from?: string | null;
   is_active: boolean;
@@ -105,6 +106,13 @@ export type Claim = {
   claim_no: number;
   /** 'allowance' is one day's daily allowance: the server adds it already approved, and nobody edits it. */
   kind?: 'expense' | 'allowance';
+  /** An allowance day only: what it is paid at, and the person's ask to have it paid as offsite (where it stands, the amount, where they went, the approver's reason if refused). */
+  place?: 'home' | 'offsite';
+  amount_home?: number | null;
+  offsite_status?: 'requested' | 'approved' | 'rejected' | null;
+  offsite_amount?: number | null;
+  offsite_note?: string | null;
+  offsite_reply?: string | null;
   employee: { id: string; full_name: string; employee_code?: string | null; department?: string | null };
   title: string;
   category: { id: string; code: string; name: string } | null;
@@ -223,19 +231,42 @@ export type AccountsSummary = {
   last_sent: { sent_at: string; sent_by_name: string | null; to_email: string; claim_count: number; total_amount: number } | null;
 };
 
+/** One day's allowance entry. amount_home is null when the day has no home allowance (a Sunday that is not paid). */
+export type AllowanceDay = {
+  day: string;
+  claim_id: string;
+  status: ClaimStatus;
+  place: 'home' | 'offsite';
+  amount: number;
+  amount_home: number | null;
+  offsite_status: 'requested' | 'approved' | 'rejected' | null;
+  offsite_amount: number | null;
+  offsite_note: string | null;
+  offsite_reply: string | null;
+  /** While an ask for offsite is with the approvers: how many there are, and whose level it is at. */
+  levels: number;
+  waiting_level: number | null;
+  waiting_on_name: string | null;
+};
+
 /** One person's daily allowance for a month: their settings, and each day that has an entry. */
 export type AllowanceMonth = {
   period: string;
   /** Today by the company's clock, YYYY-MM-DD. */
   today: string;
   daily_allowance: number | null;
+  daily_allowance_offsite: number | null;
   da_sundays: boolean;
   da_from: string | null;
-  /** Whether the caller may un-approve a day or approve it again. */
+  /** An administrator: may un-approve a day, approve it again, or set where it is paid at. */
   can_rule: boolean;
-  days: { day: string; claim_id: string; status: ClaimStatus; amount: number }[];
+  /** The person themself: may ask for a day to be paid as offsite, no further back than earliest. */
+  can_ask: boolean;
+  earliest: string;
+  days: AllowanceDay[];
   paid_days: number;
   paid_total: number;
+  offsite_days: number;
 };
 
 /** A file a reviewer can download: an Excel sheet or a PDF. */

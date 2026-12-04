@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "id": "2026-12-04-offsite-allowance",
+      "date": "2026-12-04",
+      "title": "Two daily allowance amounts",
+      "items": [
+        "The daily allowance now has two amounts: one for HQ or home region days, one for offsite or external visit days.",
+        "Tap a day in your allowance calendar and say where you went to ask for the offsite amount.",
+        "The day stays at the home amount until your approvers approve it.",
+        "An offsite visit on a Sunday is paid once it is approved, even if your Sundays are not."
+      ]
+    },
+    {
       "id": "2026-12-04-daily-allowance",
       "date": "2026-12-04",
       "title": "Daily allowance, and drag to reorder",

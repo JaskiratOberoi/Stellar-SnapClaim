@@ -24,7 +24,8 @@ public static class ApprovalEndpoints
         {
             var me = Current.From(http.User);
             await using var conn = await db.Open();
-            var where = "WHERE c.company_id = @companyId AND c.status = 'submitted' AND c.employee_id <> @userId" + (me.DecidesAll ? "" : " AND w.approver_id = @userId")
+            // Days asked to be paid as offsite wait here beside submitted claims.
+            var where = $"WHERE c.company_id = @companyId AND {ClaimEndpoints.OpenSql} AND c.employee_id <> @userId" + (me.DecidesAll ? "" : " AND w.approver_id = @userId")
                 + (period is null ? "" : " AND c.period = @period") + (employeeId is null ? "" : " AND c.employee_id = @employeeId");
             var rows = await conn.QueryAsync<ClaimEndpoints.ClaimRow>(ClaimEndpoints.ClaimSql + " " + where + " ORDER BY c.submitted_at", new { companyId = me.CompanyId, userId = me.UserId, period, employeeId });
             var list = rows.ToList();
@@ -34,7 +35,7 @@ public static class ApprovalEndpoints
             {
                 items = list.Select(ClaimEndpoints.Shape),
                 total = mine.Count,
-                total_amount = mine.Sum(c => c.Amount),
+                total_amount = mine.Sum(c => c.AskedAmount),
                 flagged = mine.Count(c => c.PolicyFlags != "[]"),
                 // Waiting on another approver; only a super admin sees these here.
                 elsewhere = list.Count - mine.Count,
@@ -58,7 +59,7 @@ public static class ApprovalEndpoints
             {
                 var claim = await conn.QuerySingleOrDefaultAsync<ClaimEndpoints.ClaimRow>(ClaimEndpoints.ClaimSql + " WHERE c.id = @id AND c.company_id = @companyId FOR UPDATE OF c", new { id, companyId = me.CompanyId }, tx);
                 if (claim is null) { skipped.Add(new { id, reason = "not_found" }); continue; }
-                if (claim.Status != "submitted") { skipped.Add(new { id, reason = $"status_{claim.Status}" }); continue; }
+                if (!claim.Open) { skipped.Add(new { id, reason = $"status_{claim.Status}" }); continue; }
                 if (claim.EmployeeId == me.UserId) { skipped.Add(new { id, reason = "own_claim" }); continue; }
                 if (!me.MayDecide(claim.EmployeeId, claim.WaitingOn)) { skipped.Add(new { id, reason = "not_your_turn" }); continue; }
 
@@ -68,14 +69,30 @@ public static class ApprovalEndpoints
                 var standIn = at is not null && claim.WaitingOn != me.UserId ? $"for {claim.WaitingOnName}" : null;
                 var place = string.Join(", ", new[] { where, standIn }.Where(p => p is not null));
                 var args = new { id, at, userId = me.UserId, note };
+                // What is being decided, for the audit trail: a claim, or a day asked to be paid as offsite.
+                var asked = claim.IsOffsiteAsk;
+                var what = asked
+                    ? $"{claim.EmployeeName}'s offsite day {claim.SpentOn:d MMM yyyy} for {claim.AskedAmount:0.##}"
+                    : $"claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##}";
 
                 if (req.Decision == "reject")
                 {
                     if (at is not null)
                         await conn.ExecuteAsync("UPDATE claim_approval SET status = 'rejected', decided_by = @userId, decided_at = now(), note = @note WHERE claim_id = @id AND level = @at", args, tx);
-                    await conn.ExecuteAsync("UPDATE claim SET status = 'rejected', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now() WHERE id = @id", args, tx);
-                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, "rejected", place.Length == 0 ? note : $"{Sentence(place)} {note}");
-                    await Audit.Log(conn, tx, http, me, "approval.reject", "claim", id, $"Rejected claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels });
+                    if (!asked)
+                        await conn.ExecuteAsync("UPDATE claim SET status = 'rejected', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now() WHERE id = @id", args, tx);
+                    else
+                        // The day stays as it was, at the home amount. A day that existed only for the ask (no home amount) has nothing to fall back to.
+                        await conn.ExecuteAsync("""
+                            UPDATE claim SET offsite_status = 'rejected', offsite_reply = @note, updated_at = now(),
+                                             status = CASE WHEN amount_home IS NULL THEN 'rejected'::claim_status ELSE status END,
+                                             decided_by = CASE WHEN amount_home IS NULL THEN @userId ELSE decided_by END,
+                                             decided_at = CASE WHEN amount_home IS NULL THEN now() ELSE decided_at END,
+                                             decision_note = CASE WHEN amount_home IS NULL THEN @note ELSE decision_note END
+                            WHERE id = @id
+                            """, args, tx);
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, asked ? "offsite_rejected" : "rejected", place.Length == 0 ? note : $"{Sentence(place)} {note}");
+                    await Audit.Log(conn, tx, http, me, "approval.reject", "claim", id, $"Rejected {what}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels, offsite = asked });
                     decided.Add(id);
                     continue;
                 }
@@ -95,15 +112,16 @@ public static class ApprovalEndpoints
 
                 if (next is null)
                 {
-                    await conn.ExecuteAsync("UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now() WHERE id = @id", args, tx);
-                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, "approved", Said(place, null, note));
-                    await Audit.Log(conn, tx, http, me, "approval.approve", "claim", id, $"Approved claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels });
+                    // For a day asked to be paid as offsite, approving it for good is what gives it the offsite amount.
+                    await conn.ExecuteAsync($"UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now(), {Allowances.GrantSql} WHERE id = @id", args, tx);
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, asked ? "offsite_approved" : "approved", Said(place, null, note));
+                    await Audit.Log(conn, tx, http, me, "approval.approve", "claim", id, $"Approved {what}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels, offsite = asked });
                 }
                 else
                 {
                     await conn.ExecuteAsync("UPDATE claim SET updated_at = now() WHERE id = @id", args, tx);
                     await ClaimEndpoints.Event(conn, tx, id, me.UserId, "level_approved", Said(place, $"Goes to {next.ApproverName} next.", note));
-                    await Audit.Log(conn, tx, http, me, "approval.approve_level", "claim", id, $"Approved claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##} ({place}); it goes to {next.ApproverName} next", new { note, level = at, levels = claim.ApprovalLevels, next = next.ApproverName });
+                    await Audit.Log(conn, tx, http, me, "approval.approve_level", "claim", id, $"Approved {what} ({place}); it goes to {next.ApproverName} next", new { note, level = at, levels = claim.ApprovalLevels, next = next.ApproverName, offsite = asked });
                     forwarded.Add(new { id, to = next.ApproverName, level = next.Level });
                 }
                 decided.Add(id);

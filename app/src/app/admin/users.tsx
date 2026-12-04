@@ -2,7 +2,7 @@ import { SymbolView } from 'expo-symbols';
 import { useState } from 'react';
 import { StyleSheet, Switch, View } from 'react-native';
 
-import { AllowanceDays } from '@/components/allowance-days';
+import { AllowanceCalendar, useAllowanceMonth } from '@/components/allowance-days';
 import { Button } from '@/components/button';
 import { Chip } from '@/components/chip';
 import { Field, FieldGroup } from '@/components/field';
@@ -38,8 +38,9 @@ type Form = {
   department: string;
   password: string;
   is_active: boolean;
-  /** The daily allowance as typed (empty for none), whether Sundays are paid, and the first day it applies to. */
+  /** The daily allowance as typed (empty for none): a day at home, a day offsite; whether Sundays are paid, and the first day it applies to. */
   daily_allowance: string;
+  daily_allowance_offsite: string;
   da_sundays: boolean;
   da_from: string;
 };
@@ -56,7 +57,7 @@ function temporaryPassword(): string {
 /** A date as people here type it: DD/MM/YYYY. */
 const dmy = (iso: string) => iso.split('-').reverse().join('/');
 
-const blank = (): Form => ({ email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true, daily_allowance: '', da_sundays: false, da_from: dmy(todayIso()) });
+const blank = (): Form => ({ email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true, daily_allowance: '', daily_allowance_offsite: '', da_sundays: false, da_from: dmy(todayIso()) });
 
 export default function UsersScreen() {
   const theme = useTheme();
@@ -96,6 +97,7 @@ export default function UsersScreen() {
             password: '',
             is_active: u.is_active,
             daily_allowance: u.daily_allowance ? String(u.daily_allowance) : '',
+            daily_allowance_offsite: u.daily_allowance_offsite ? String(u.daily_allowance_offsite) : '',
             da_sundays: u.da_sundays ?? false,
             da_from: dmy(u.da_from ?? todayIso()),
           },
@@ -109,10 +111,13 @@ export default function UsersScreen() {
   const chainNames = chain.map((c) => c.label);
 
   // The daily allowance. A change of amount or of the Sunday rule applies from today, unless a start date has been typed.
-  const allowance = Number(form.daily_allowance.replace(/,/g, '')) || 0;
-  const allowanceBad = form.daily_allowance.trim() !== '' && !/^\d+(\.\d{1,2})?$/.test(form.daily_allowance.replace(/,/g, '').trim());
+  const amountOf = (text: string) => Number(text.replace(/,/g, '')) || 0;
+  const amountBad = (text: string) => text.trim() !== '' && !/^\d+(\.\d{1,2})?$/.test(text.replace(/,/g, '').trim());
+  const allowance = amountOf(form.daily_allowance);
+  const offsite = amountOf(form.daily_allowance_offsite);
+  const allowanceBad = amountBad(form.daily_allowance) || amountBad(form.daily_allowance_offsite);
   const fromDate = parseIsoDate(form.da_from);
-  const fromBad = allowance > 0 && !fromDate;
+  const fromBad = (allowance > 0 || offsite > 0) && !fromDate;
   const symbol = company?.currency === 'INR' || !company ? '₹' : `${company.currency} `;
   const setAllowance = (changes: Partial<Form>) => setForm((f) => ({ ...f, ...changes, da_from: fromTyped ? f.da_from : dmy(todayIso()) }));
 
@@ -127,7 +132,8 @@ export default function UsersScreen() {
         department: form.department || null,
         password: form.password || null,
         daily_allowance: allowance,
-        da_from: allowance > 0 && fromDate ? toIso(fromDate) : null,
+        daily_allowance_offsite: offsite,
+        da_from: (allowance > 0 || offsite > 0) && fromDate ? toIso(fromDate) : null,
       };
       if (editing === 'new') await api('/api/v1/admin/users', { body });
       else if (editing) {
@@ -203,15 +209,26 @@ export default function UsersScreen() {
                 </ThemedText>
                 <FieldGroup>
                   <Field
-                    label="Amount per day"
+                    label="HQ or home region, per day"
                     prefix={symbol}
                     value={form.daily_allowance}
                     onChangeText={(v) => setAllowance({ daily_allowance: v })}
                     placeholder="None"
                     keyboardType="decimal-pad"
-                    error={allowanceBad ? 'Use a number, like 300' : null}
+                    error={amountBad(form.daily_allowance) ? 'Use a number, like 300' : null}
                   />
-                  {allowance > 0 ? (
+                  <Field
+                    label="Offsite or external visit, per day"
+                    prefix={symbol}
+                    value={form.daily_allowance_offsite}
+                    onChangeText={(v) => setForm((f) => ({ ...f, daily_allowance_offsite: v }))}
+                    placeholder="None"
+                    keyboardType="decimal-pad"
+                    error={amountBad(form.daily_allowance_offsite) ? 'Use a number, like 600' : null}
+                  />
+                </FieldGroup>
+                <FieldGroup>
+                  {allowance > 0 || offsite > 0 ? (
                     <Field
                       label="Starts on"
                       value={form.da_from}
@@ -232,11 +249,19 @@ export default function UsersScreen() {
                   </View>
                 ) : null}
                 <ThemedText type="small" themeColor="textSecondary">
-                  {allowance > 0 && fromDate
-                    ? `${formatMoney(allowance, company?.currency)} goes on their sheet every day${form.da_sundays ? '' : ' except Sundays'}, already approved, from ${formatDate(toIso(fromDate))}. Days already on the sheet keep the amount they have.`
-                    : 'Leave the amount empty for none. With an amount, it goes on their sheet every day, already approved, with no receipt needed.'}
+                  {[
+                    allowance > 0 && fromDate
+                      ? `${formatMoney(allowance, company?.currency)} goes on their sheet every day${form.da_sundays ? '' : ' except Sundays'}, already approved, from ${formatDate(toIso(fromDate))}. Days already on the sheet keep the amount they have.`
+                      : null,
+                    offsite > 0
+                      ? `They mark the days they were offsite; once their approvers approve, such a day is paid ${formatMoney(offsite, company?.currency)}${allowance > 0 ? ' instead' : ''}${form.da_sundays || allowance === 0 ? '' : ', even on a Sunday'}.`
+                      : null,
+                    allowance === 0 && offsite === 0 ? 'Leave both empty for none. The home amount goes on their sheet every day, already approved; the offsite amount is for days they mark as offsite and their approvers approve.' : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')}
                 </ThemedText>
-                {editing !== 'new' && editing.daily_allowance ? <AllowanceDays userId={editing.id} firstName={editing.full_name.split(' ')[0]} currency={company?.currency} /> : null}
+                {editing !== 'new' && (editing.daily_allowance || editing.daily_allowance_offsite) ? <PersonAllowance userId={editing.id} firstName={editing.full_name.split(' ')[0]} currency={company?.currency} /> : null}
                 {editing !== 'new' && editing.reset_requested_at ? (
                   <View style={[styles.asked, { backgroundColor: theme.warningSoft }]}>
                     <SymbolView name={{ ios: 'key.fill', android: 'key', web: 'key' }} size={18} tintColor={theme.warning} />
@@ -325,7 +350,9 @@ export default function UsersScreen() {
                     </ThemedText>
                     <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
                       {approversPhrase(u) ? `Claims go to ${approversPhrase(u)}` : 'No approver set'}
-                      {u.daily_allowance ? ` · Allowance ${formatMoney(u.daily_allowance, company?.currency)} a day` : ''}
+                      {u.daily_allowance || u.daily_allowance_offsite
+                        ? ` · Allowance ${[u.daily_allowance ? `${formatMoney(u.daily_allowance, company?.currency)} home` : null, u.daily_allowance_offsite ? `${formatMoney(u.daily_allowance_offsite, company?.currency)} offsite` : null].filter(Boolean).join(', ')}`
+                        : ''}
                       {u.is_active ? '' : ' · Inactive'}
                       {editable ? '' : ' · Super admin only'}
                     </ThemedText>
@@ -353,6 +380,17 @@ export default function UsersScreen() {
   );
 }
 
+/** One person's allowance calendar, as an administrator works it: set a day to offsite or back, un-approve it or approve it again. */
+function PersonAllowance({ userId, firstName, currency }: { userId: string; firstName: string; currency?: string }) {
+  const theme = useTheme();
+  const month = useAllowanceMonth(userId);
+  return (
+    <View style={[styles.calendar, { backgroundColor: theme.backgroundElement }]}>
+      <AllowanceCalendar month={month} firstName={firstName} currency={currency} />
+    </View>
+  );
+}
+
 function initials(name: string): string {
   return name
     .split(/\s+/)
@@ -363,6 +401,7 @@ function initials(name: string): string {
 
 const styles = StyleSheet.create({
   form: { gap: Spacing.three },
+  calendar: { padding: Spacing.three, borderRadius: 16 },
   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
   switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   actions: { flexDirection: 'row', gap: Spacing.two, justifyContent: 'flex-end', paddingTop: Spacing.two },
