@@ -38,6 +38,8 @@ export type User = {
   manager_name?: string | null;
   /** Who approves this person's claims, in order. A claim is approved once each of them has approved it. */
   approvers?: { id: string; full_name: string }[];
+  /** Their claims need no approval: each is approved the moment it is submitted. Only a super admin sets this. */
+  auto_approve?: boolean;
   /** The daily allowance, if the person has one: the amount for a day at HQ or in the home region, the amount for a day offsite, whether Sundays are paid, and the first day it applies to (YYYY-MM-DD). */
   daily_allowance?: number | null;
   daily_allowance_offsite?: number | null;

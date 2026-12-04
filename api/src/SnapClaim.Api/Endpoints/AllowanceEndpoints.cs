@@ -104,6 +104,16 @@ public static class AllowanceEndpoints
                     """, new { id, rate, note }, tx);
             }
 
+            // Someone whose claims need no approval: the day is offsite from this moment.
+            if (await Approvals.IsAutomatic(conn, me.UserId, tx))
+            {
+                await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id }, tx);
+                await ClaimEndpoints.Event(conn, tx, id, me.UserId, "offsite_asked", note);
+                await Approvals.ApproveAutomatically(conn, tx, claimId: id);
+                await Audit.Log(conn, tx, http, me, "allowance.offsite_ask", "claim", id, $"Marked {req.Day:d MMM yyyy} as an offsite day ({rate:0.##}): {note}; approved automatically", new { day = req.Day, rate, note, levels = 0, automatic = true });
+                await tx.CommitAsync();
+                return Results.Ok(await Allowances.View(conn, me.CompanyId, me.UserId, req.Day.ToString("yyyy-MM"), canRule: false, own: true));
+            }
             // The ask goes through the person's approvers in order, like a claim. With none it waits for a super admin, if there is another one.
             var levels = await Approvals.Start(conn, tx, id, me.UserId);
             if (levels == 0 && !await conn.ExecuteScalarAsync<bool>(

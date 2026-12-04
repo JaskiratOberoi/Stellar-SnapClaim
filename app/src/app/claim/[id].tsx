@@ -122,6 +122,21 @@ export default function ClaimDetailScreen() {
             </View>
           </Reveal>
         ) : null}
+        {sent === '1' && claim.status === 'approved' && levels === 0 && !allowance ? (
+          <Reveal y={8} delay={120}>
+            <View style={[styles.sent, { backgroundColor: theme.successSoft }]}>
+              <CheckDraw size={48} tone="green" delay={320} />
+              <View style={styles.sentText}>
+                <ThemedText type="semibold" style={{ color: theme.success }}>
+                  Submitted and approved
+                </ThemedText>
+                <ThemedText type="small" style={{ color: theme.success }}>
+                  Your claims need no approval, so this one is approved already.
+                </ThemedText>
+              </View>
+            </View>
+          </Reveal>
+        ) : null}
         <Reveal y={10}>
         <View style={styles.hero}>
           <StatCard

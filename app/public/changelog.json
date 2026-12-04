@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "id": "2026-12-04-auto-approve",
+      "version": "1.10",
+      "date": "2026-12-04",
+      "title": "Claims that need no approval",
+      "items": [
+        "The super admin can mark a person whose claims are approved automatically, under People.",
+        "Their claims are approved the moment they are submitted; the policy check still applies.",
+        "The super admin's own claims work this way from now on."
+      ]
+    },
+    {
       "id": "2026-12-04-receipt-reading",
       "version": "1.9",
       "date": "2026-12-04",

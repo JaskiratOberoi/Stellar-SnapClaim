@@ -141,6 +141,38 @@ public static class Approvals
         return finished;
     }
 
+    public const string AutomaticNote = "Approved automatically: this person's claims need no approval.";
+
+    /// <summary>
+    /// For people whose claims need no approval (app_user.auto_approve): approves
+    /// what of theirs is waiting, without anybody deciding it. That is a claim
+    /// they have just submitted, a day they have just asked to be paid as
+    /// offsite, or whatever was already waiting when the setting was switched
+    /// on. Narrow it to one person or one claim, or leave both out to settle
+    /// everyone's. Returns how many it approved.
+    /// </summary>
+    public static async Task<int> ApproveAutomatically(NpgsqlConnection conn, NpgsqlTransaction? tx, Guid? employeeId = null, Guid? claimId = null)
+    {
+        var waiting = (await conn.QueryAsync<(Guid id, bool asked)>("""
+            SELECT c.id, coalesce(c.offsite_status = 'requested', false) AS asked
+            FROM claim c JOIN app_user u ON u.id = c.employee_id
+            WHERE u.auto_approve AND (c.status = 'submitted' OR c.offsite_status = 'requested')
+              AND (@employeeId::uuid IS NULL OR u.id = @employeeId) AND (@claimId::uuid IS NULL OR c.id = @claimId)
+            ORDER BY c.claim_no FOR UPDATE OF c
+            """, new { employeeId, claimId }, tx)).ToList();
+        foreach (var (id, asked) in waiting)
+        {
+            await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id AND status = 'pending'", new { id }, tx);
+            // Nobody decided it, so decided_by stays empty; the sheets say "approved automatically".
+            await conn.ExecuteAsync($"UPDATE claim SET status = 'approved', decided_by = NULL, decided_at = now(), updated_at = now(), {Allowances.GrantSql} WHERE id = @id", new { id }, tx);
+            await conn.ExecuteAsync("INSERT INTO claim_event(claim_id, action, note) VALUES (@id, @action, @note)", new { id, action = asked ? "offsite_approved" : "approved", note = AutomaticNote }, tx);
+        }
+        return waiting.Count;
+    }
+
+    public static Task<bool> IsAutomatic(NpgsqlConnection conn, Guid employeeId, NpgsqlTransaction? tx = null)
+        => conn.ExecuteScalarAsync<bool>("SELECT auto_approve FROM app_user WHERE id = @employeeId", new { employeeId }, tx);
+
     /// <summary>"Priya Approver, then Meera Admin": a person's approvers as a phrase, or null when none are set.</summary>
     public const string NamesSql = "(SELECT string_agg(a.full_name, ', then ' ORDER BY s.level) FROM approver_step s JOIN app_user a ON a.id = s.approver_id WHERE s.employee_id = e.id)";
 }

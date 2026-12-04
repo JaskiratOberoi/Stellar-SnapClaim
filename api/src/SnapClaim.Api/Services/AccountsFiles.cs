@@ -437,7 +437,7 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         };
         var on = l.DecidedAt is { } at ? AccountsSummary.Local(at, s.Timezone).ToString("d MMM yyyy", CultureInfo.InvariantCulture) : null;
         if (l.IsPayable)
-            facts.Add(("Approved", string.Join(", ", new[] { string.IsNullOrWhiteSpace(l.ApprovedBy) ? null : $"by {l.ApprovedBy}", on }.Where(x => x is not null))));
+            facts.Add(("Approved", string.Join(", ", new[] { string.IsNullOrWhiteSpace(l.ApprovedBy) ? "automatically" : $"by {l.ApprovedBy}", on }.Where(x => x is not null))));
         else if (l.Status == "rejected")
             facts.Add(("Rejected", string.Join(", ", new[] { string.IsNullOrWhiteSpace(l.DecidedByName) ? null : $"by {l.DecidedByName}", on }.Where(x => x is not null))));
         else

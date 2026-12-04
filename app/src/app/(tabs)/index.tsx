@@ -87,7 +87,7 @@ export default function TodayScreen() {
 
   // The welcome tour, the first time this person lands here with their claims loaded.
   const tour = useMemo(
-    () => (user ? homeTour({ firstName, approvers: goesTo, hasCap: cap !== null, approves: can('claims.approve'), reviews: can('months.review'), extraction: extractionEnabled }) : null),
+    () => (user ? homeTour({ firstName, approvers: goesTo, automatic: !!user.auto_approve, hasCap: cap !== null, approves: can('claims.approve'), reviews: can('months.review'), extraction: extractionEnabled }) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [user?.id, firstName, goesTo, cap, extractionEnabled],
   );
@@ -139,7 +139,7 @@ export default function TodayScreen() {
               format={whole}
               unit={`/ ${pluralise(items.length, 'claim')}`}
               fraction={items.length ? pending.length / items.length : 0}
-              note={goesTo ? `Goes to ${goesTo}` : 'No approver set'}
+              note={user?.auto_approve ? 'Yours are approved automatically' : goesTo ? `Goes to ${goesTo}` : 'No approver set'}
               delay={60}
             />
             </GuideTarget>

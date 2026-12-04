@@ -57,7 +57,9 @@ public sealed class Bootstrap(Db db, SnapClaimOptions options, ILogger<Bootstrap
             return id;
         }
 
-        await Add(options.BootstrapAdminEmail, "Administrator", Roles.SuperAdmin, options.BootstrapAdminPassword, code: "ADM01", dept: "Administration");
+        var admin = await Add(options.BootstrapAdminEmail, "Administrator", Roles.SuperAdmin, options.BootstrapAdminPassword, code: "ADM01", dept: "Administration");
+        // Nobody is above the first super admin to approve their claims, so theirs need no approval.
+        await conn.ExecuteAsync("UPDATE app_user SET auto_approve = true WHERE id = @admin", new { admin });
         log.LogWarning("Bootstrapped admin {Email}. Change the password after first sign-in.", options.BootstrapAdminEmail);
 
         if (!options.SeedDev) return;

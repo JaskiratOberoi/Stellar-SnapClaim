@@ -38,6 +38,8 @@ type Form = {
   department: string;
   password: string;
   is_active: boolean;
+  /** Their claims need no approval. Only a super admin sees or sets this. */
+  auto_approve: boolean;
   /** The daily allowance as typed (empty for none): a day at home, a day offsite; whether Sundays are paid, and the first day it applies to. */
   daily_allowance: string;
   daily_allowance_offsite: string;
@@ -57,7 +59,7 @@ function temporaryPassword(): string {
 /** A date as people here type it: DD/MM/YYYY. */
 const dmy = (iso: string) => iso.split('-').reverse().join('/');
 
-const blank = (): Form => ({ email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true, daily_allowance: '', daily_allowance_offsite: '', da_sundays: false, da_from: dmy(todayIso()) });
+const blank = (): Form => ({ email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true, auto_approve: false, daily_allowance: '', daily_allowance_offsite: '', da_sundays: false, da_from: dmy(todayIso()) });
 
 export default function UsersScreen() {
   const theme = useTheme();
@@ -96,6 +98,7 @@ export default function UsersScreen() {
             department: u.department ?? '',
             password: '',
             is_active: u.is_active,
+            auto_approve: u.auto_approve ?? false,
             daily_allowance: u.daily_allowance ? String(u.daily_allowance) : '',
             daily_allowance_offsite: u.daily_allowance_offsite ? String(u.daily_allowance_offsite) : '',
             da_sundays: u.da_sundays ?? false,
@@ -131,6 +134,8 @@ export default function UsersScreen() {
         employee_code: form.employee_code || null,
         department: form.department || null,
         password: form.password || null,
+        // Only a super admin may say whose claims need no approval; anyone else leaves it as it is.
+        auto_approve: seniorRoles ? form.auto_approve : undefined,
         daily_allowance: allowance,
         daily_allowance_offsite: offsite,
         da_from: (allowance > 0 || offsite > 0) && fromDate ? toIso(fromDate) : null,
@@ -184,10 +189,16 @@ export default function UsersScreen() {
                   ))}
                 </View>
                 <ThemedText type="label" themeColor="textMuted">
-                  Approvers, in order
+                  {form.auto_approve ? 'Approval' : 'Approvers, in order'}
                 </ThemedText>
-                {chain.length > 0 ? <OrderList items={chain} onReorder={(ids) => setForm((f) => ({ ...f, approver_ids: ids }))} onRemove={removeApprover} /> : null}
-                {chain.length < MOST_APPROVERS ? (
+                {seniorRoles ? (
+                  <View style={styles.switchRow}>
+                    <ThemedText>Approve their claims automatically</ThemedText>
+                    <Switch value={form.auto_approve} onValueChange={(v) => setForm((f) => ({ ...f, auto_approve: v }))} trackColor={{ true: theme.accent }} />
+                  </View>
+                ) : null}
+                {form.auto_approve ? null : chain.length > 0 ? <OrderList items={chain} onReorder={(ids) => setForm((f) => ({ ...f, approver_ids: ids }))} onRemove={removeApprover} /> : null}
+                {!form.auto_approve && chain.length < MOST_APPROVERS ? (
                   <View style={styles.chips}>
                     {approvers
                       .filter((a) => (editing === 'new' || a.id !== editing.id) && !form.approver_ids.includes(a.id))
@@ -197,7 +208,9 @@ export default function UsersScreen() {
                   </View>
                 ) : null}
                 <ThemedText type="small" themeColor="textSecondary">
-                  {chainNames.length === 0
+                  {form.auto_approve
+                    ? `Their claims are approved the moment they are submitted, and nobody is asked. The policy check still applies${editing !== 'new' && !editing.auto_approve ? '; saving also approves any claim of theirs that is waiting now' : ''}.`
+                    : chainNames.length === 0
                     ? 'Nobody yet. Tap a person to add them as an approver.'
                     : chainNames.length === 1
                       ? `${chainNames[0]} approves their claims. Tap someone else to add a second level.`
@@ -349,7 +362,7 @@ export default function UsersScreen() {
                       {[u.employee_code, u.department, u.email].filter(Boolean).join(' · ')}
                     </ThemedText>
                     <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
-                      {approversPhrase(u) ? `Claims go to ${approversPhrase(u)}` : 'No approver set'}
+                      {u.auto_approve ? 'Claims are approved automatically' : approversPhrase(u) ? `Claims go to ${approversPhrase(u)}` : 'No approver set'}
                       {u.daily_allowance || u.daily_allowance_offsite
                         ? ` · Allowance ${[u.daily_allowance ? `${formatMoney(u.daily_allowance, company?.currency)} home` : null, u.daily_allowance_offsite ? `${formatMoney(u.daily_allowance_offsite, company?.currency)} offsite` : null].filter(Boolean).join(', ')}`
                         : ''}

@@ -61,7 +61,7 @@ export default function SettingsScreen() {
     await guide.reset();
     router.navigate('/');
     const firstName = user.full_name.split(' ')[0] ?? '';
-    setTimeout(() => guide.start(homeTour({ firstName, approvers: approversPhrase(user), hasCap: companyRule?.max_per_month != null, approves: can('claims.approve'), reviews: can('months.review'), extraction: extractionEnabled })), 400);
+    setTimeout(() => guide.start(homeTour({ firstName, approvers: approversPhrase(user), automatic: !!user.auto_approve, hasCap: companyRule?.max_per_month != null, approves: can('claims.approve'), reviews: can('months.review'), extraction: extractionEnabled })), 400);
   };
 
   return (
@@ -74,7 +74,7 @@ export default function SettingsScreen() {
             {user.employee_code ? <Fact label="Employee code" value={user.employee_code} /> : null}
             {user.department ? <Fact label="Department" value={user.department} /> : null}
             <Fact label="Email" value={user.email} />
-            <Fact label="Approvers" value={approversPhrase(user) ?? 'Nobody yet'} />
+            <Fact label="Approvers" value={user.auto_approve ? 'None needed: your claims are approved automatically' : (approversPhrase(user) ?? 'Nobody yet')} />
             {user.daily_allowance || user.daily_allowance_offsite ? (
               <Fact
                 label="Daily allowance"

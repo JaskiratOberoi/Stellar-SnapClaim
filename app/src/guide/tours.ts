@@ -6,6 +6,8 @@ type Who = {
   firstName: string;
   /** "Priya, then Meera": who approves this person's claims, in order. */
   approvers: string | null;
+  /** Their claims need no approval. */
+  automatic?: boolean;
   hasCap: boolean;
   approves: boolean;
   reviews: boolean;
@@ -40,7 +42,9 @@ export function homeTour(who: Who) {
     {
       target: 'waiting',
       title: 'Who approves it',
-      body: `${who.approvers ? `Your claims go to ${who.approvers}.` : 'Your administrator sets who approves your claims.'} A rejection comes back with a note; fix it and send it again.`,
+      body: who.automatic
+        ? 'Your claims need no approval: each one is approved the moment you submit it, as long as it passes the policy check.'
+        : `${who.approvers ? `Your claims go to ${who.approvers}.` : 'Your administrator sets who approves your claims.'} A rejection comes back with a note; fix it and send it again.`,
     },
   ];
   if (who.approves) {

@@ -349,6 +349,15 @@ public static class ClaimEndpoints
         if (blocking.Count > 0) throw new ApiException(422, "policy_blocked", blocking[0].Message, new { flags });
         await conn.ExecuteAsync("UPDATE claim SET status = 'submitted', submitted_at = now(), policy_flags = @flags::jsonb, decided_by = NULL, decided_at = NULL, decision_note = NULL, updated_at = now() WHERE id = @id",
             new { id, flags = JsonSerializer.Serialize(flags, JsonOpts) }, tx);
+        // Someone whose claims need no approval: it is approved here and now, and no approver ever sees it in their queue.
+        if (await Approvals.IsAutomatic(conn, claim.EmployeeId, tx))
+        {
+            await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id }, tx);
+            await Event(conn, tx, id, me.UserId, "submitted", flags.Count == 0 ? null : $"{flags.Count} policy flag(s).");
+            await Approvals.ApproveAutomatically(conn, tx, claimId: id);
+            await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}; approved automatically", new { flags = flags.Count, levels = 0, automatic = true });
+            return;
+        }
         // The claim takes its own copy of the person's approvers, in order. With none, it waits for a super admin, if there is another one.
         var levels = await Approvals.Start(conn, tx, id, claim.EmployeeId);
         if (levels == 0 && !await conn.ExecuteScalarAsync<bool>(

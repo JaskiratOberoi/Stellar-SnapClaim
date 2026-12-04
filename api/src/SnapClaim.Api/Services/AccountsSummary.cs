@@ -63,7 +63,8 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         public string Detail => Status switch
         {
             "approved" or "cleared" when IsAllowance && Place != "offsite" => OffsiteStatus == "requested" ? $"Home amount; offsite asked, with {WaitingOnName ?? "the super admin"}" : "Added automatically",
-            "approved" or "cleared" => string.IsNullOrWhiteSpace(ApprovedBy) ? "" : $"By {ApprovedBy}",
+            // Nobody's name on an approved claim means it needed no approval.
+            "approved" or "cleared" => string.IsNullOrWhiteSpace(ApprovedBy) ? "Approved automatically" : $"By {ApprovedBy}",
             "rejected" => string.Join(": ", new[] { string.IsNullOrWhiteSpace(DecidedByName) ? null : $"By {DecidedByName}", DecisionNote }.Where(x => !string.IsNullOrWhiteSpace(x))),
             _ => WaitingOnName is null ? "No approver set" : ApprovalLevels > 1 ? $"With {WaitingOnName}, level {WaitingLevel} of {ApprovalLevels}" : $"With {WaitingOnName}",
         };

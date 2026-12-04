@@ -16,8 +16,12 @@ public static class AdminEndpoints
     /// send them). DaSundays says whether Sundays are paid; DaFrom is the first
     /// day the settings apply to, today if not given.
     /// </para>
+    /// <para>
+    /// AutoApprove marks a person whose claims need no approval; only a super
+    /// admin may change it, and leaving it out leaves it as it is.
+    /// </para>
     public sealed record UserInput(string Email, string FullName, string Role, Guid? ManagerId, string? EmployeeCode, string? Department, string? Password, bool? IsActive, List<Guid>? ApproverIds,
-        decimal? DailyAllowance, bool? DaSundays, DateOnly? DaFrom, decimal? DailyAllowanceOffsite);
+        decimal? DailyAllowance, bool? DaSundays, DateOnly? DaFrom, decimal? DailyAllowanceOffsite, bool? AutoApprove);
     public sealed record ResetPasswordRequest(string NewPassword);
     public sealed record CategoryInput(string Code, string Name, string? Icon, int? SortOrder, bool? IsActive);
     public sealed record RuleInput(Guid? CategoryId, decimal? MaxPerClaim, decimal? MaxPerMonth, decimal? ReceiptRequiredAbove, int? MaxDaysToSubmit, string? Notes);
@@ -49,14 +53,15 @@ public static class AdminEndpoints
             List<Guid> chain = input.ApproverIds ?? (input.ManagerId is { } m ? [m] : []);
             await Approvals.Check(conn, me.CompanyId, null, chain);
             var allowance = await AllowanceFor(conn, me.CompanyId, input, new Allowances.Settings(), reactivated: false);
+            if (input.AutoApprove == true) me.RequireSuperAdmin();
             if (await conn.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM app_user WHERE email = @email)", new { email = input.Email.Trim() }))
                 throw ApiException.Conflict("email_taken", "A user with this email already exists");
             await using var tx = await conn.BeginTransactionAsync();
             var id = await conn.ExecuteScalarAsync<Guid>("""
-                INSERT INTO app_user(company_id, email, full_name, employee_code, department, password_hash, role, daily_allowance, daily_allowance_offsite, da_sundays, da_from)
-                VALUES (@companyId, @email, @name, @code, @dept, @hash, @role::user_role, @allowance, @offsite, @sundays, @from) RETURNING id
+                INSERT INTO app_user(company_id, email, full_name, employee_code, department, password_hash, role, daily_allowance, daily_allowance_offsite, da_sundays, da_from, auto_approve)
+                VALUES (@companyId, @email, @name, @code, @dept, @hash, @role::user_role, @allowance, @offsite, @sundays, @from, @auto) RETURNING id
                 """, new { companyId = me.CompanyId, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), hash = Bootstrap.Hash(input.Password!), role = input.Role,
-                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom }, tx);
+                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom, auto = input.AutoApprove == true }, tx);
             await Approvals.Save(conn, tx, id, chain, me.UserId);
             await Audit.Log(conn, tx, http, me, "user.create", "user", id, $"Added {input.FullName.Trim()} ({input.Email.Trim()}) as {input.Role}{(allowance.On ? $", daily allowance {allowance.DailyAllowance:0.##}" : "")}",
                 new { input.Role, approver_ids = chain, input.EmployeeCode, input.Department, daily_allowance = allowance.DailyAllowance, daily_allowance_offsite = allowance.DailyAllowanceOffsite, da_sundays = allowance.DaSundays, da_from = allowance.DaFrom });
@@ -87,6 +92,9 @@ public static class AdminEndpoints
             var stopsApproving = existing.IsActive && existing.Role != Roles.Employee && (input.IsActive == false || input.Role == Roles.Employee);
             var before = await Allowances.Of(conn, id);
             var allowance = await AllowanceFor(conn, me.CompanyId, input, before, reactivated: !existing.IsActive && input.IsActive == true);
+            // Whether their claims need no approval: a super admin's call, and nobody else's.
+            var auto = input.AutoApprove ?? existing.AutoApprove;
+            if (auto != existing.AutoApprove) me.RequireSuperAdmin();
             var allowanceChanged = allowance.DailyAllowance != before.DailyAllowance || allowance.DailyAllowanceOffsite != before.DailyAllowanceOffsite || allowance.DaSundays != before.DaSundays || allowance.DaFrom != before.DaFrom;
             // Before the settings change, the days owed under the old ones go on the sheet, so moving the start date forward drops none.
             if (allowanceChanged && existing.IsActive) await Allowances.Fill(conn, id);
@@ -95,16 +103,18 @@ public static class AdminEndpoints
             await conn.ExecuteAsync("""
                 UPDATE app_user SET email = @email, full_name = @name, employee_code = @code, department = @dept, role = @role::user_role,
                                     is_active = coalesce(@isActive, is_active), session_version = session_version + @bump,
-                                    daily_allowance = @allowance, daily_allowance_offsite = @offsite, da_sundays = @sundays, da_from = @from, updated_at = now()
+                                    daily_allowance = @allowance, daily_allowance_offsite = @offsite, da_sundays = @sundays, da_from = @from, auto_approve = @auto, updated_at = now()
                 WHERE id = @id
                 """, new { id, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), role = input.Role, input.IsActive, bump = roleChanged ? 1 : 0,
-                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom }, tx);
+                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom, auto }, tx);
             // Claims still waiting move onto the new order; any that now need nobody else are approved.
             var finished = chainChanged ? await Approvals.Save(conn, tx, id, chain, me.UserId) : 0;
             if (stopsApproving) finished += await Approvals.Unseat(conn, tx, id, me.UserId);
+            // Switched on: what of theirs is waiting is approved along with the change.
+            var settled = auto && !existing.AutoApprove ? await Approvals.ApproveAutomatically(conn, tx, employeeId: id) : 0;
             await Audit.Log(conn, tx, http, me, input.IsActive == false && existing.IsActive ? "user.deactivate" : "user.update", "user", id,
-                $"Updated {input.FullName.Trim()}: {input.Role}{(input.IsActive == false ? ", inactive" : "")}{(existing.Role != input.Role ? $" (was {existing.Role})" : "")}{(chainChanged ? ", approvers changed" : "")}{(allowanceChanged ? allowance.Any ? $", daily allowance {allowance.DailyAllowance ?? 0:0.##} at home and {allowance.DailyAllowanceOffsite ?? 0:0.##} offsite{(allowance.DaSundays ? ", Sundays paid" : "")}, from {allowance.DaFrom:d MMM yyyy}" : ", daily allowance off" : "")}{(finished > 0 ? $"; {finished} waiting claim(s) needed nobody else and are approved" : "")}",
-                new { input.Role, approver_ids = chain, approvers_changed = chainChanged, input.IsActive, previous_role = existing.Role, claims_approved = finished,
+                $"Updated {input.FullName.Trim()}: {input.Role}{(input.IsActive == false ? ", inactive" : "")}{(existing.Role != input.Role ? $" (was {existing.Role})" : "")}{(chainChanged ? ", approvers changed" : "")}{(allowanceChanged ? allowance.Any ? $", daily allowance {allowance.DailyAllowance ?? 0:0.##} at home and {allowance.DailyAllowanceOffsite ?? 0:0.##} offsite{(allowance.DaSundays ? ", Sundays paid" : "")}, from {allowance.DaFrom:d MMM yyyy}" : ", daily allowance off" : "")}{(auto != existing.AutoApprove ? auto ? ", claims now need no approval" : ", claims now need approval again" : "")}{(finished > 0 ? $"; {finished} waiting claim(s) needed nobody else and are approved" : "")}{(settled > 0 ? $"; {settled} waiting claim(s) approved automatically" : "")}",
+                new { input.Role, approver_ids = chain, approvers_changed = chainChanged, input.IsActive, previous_role = existing.Role, claims_approved = finished + settled, auto_approve = auto,
                       daily_allowance = allowance.DailyAllowance, daily_allowance_offsite = allowance.DailyAllowanceOffsite, da_sundays = allowance.DaSundays, da_from = allowance.DaFrom });
             await tx.CommitAsync();
             if (allowance.On) await Allowances.Fill(conn, id);

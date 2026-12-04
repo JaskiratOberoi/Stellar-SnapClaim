@@ -161,5 +161,11 @@ AuditEndpoints.Map(api);
 await app.Services.GetRequiredService<Migrator>().ApplyAsync(CancellationToken.None);
 await app.Services.GetRequiredService<Migrator>().SeedDevAsync(CancellationToken.None);
 await app.Services.GetRequiredService<Bootstrap>().RunAsync(CancellationToken.None);
+// Anything left waiting that belongs to someone whose claims need no approval (set by a migration, say) is settled now.
+await using (var conn = await app.Services.GetRequiredService<Db>().Open())
+{
+    var settled = await Approvals.ApproveAutomatically(conn, null);
+    if (settled > 0) app.Logger.LogInformation("Approved {Count} waiting claim(s) of people whose claims need no approval", settled);
+}
 
 app.Run();

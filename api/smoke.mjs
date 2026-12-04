@@ -296,6 +296,32 @@ const madeAdmin = await call('PUT', `/api/v1/admin/users/${onboarded.data.id}`, 
 assert.equal(madeAdmin.status, 200, JSON.stringify(madeAdmin.data));
 log('Super admin can still hand out admin and deactivate the smoke account');
 
+// Claims that need no approval: a setting on the person, and only a super admin's to give.
+const trusted = { email: `trusted-${stamp}@snapclaim.local`, full_name: 'Smoke Trusted', role: 'employee', password: 'Welcome123!', approver_ids: [manager.user.id] };
+assert.equal((await call('POST', '/api/v1/admin/users', { token: director.access_token, body: { ...trusted, auto_approve: true } })).status, 403, 'an admin cannot create someone whose claims need no approval');
+const trustedUser = await call('POST', '/api/v1/admin/users', { token: director.access_token, body: trusted });
+assert.equal(trustedUser.status, 201, JSON.stringify(trustedUser.data));
+assert.equal(trustedUser.data.auto_approve, false);
+const saveTrusted = (token, changes) => call('PUT', `/api/v1/admin/users/${trustedUser.data.id}`, { token, body: { ...trusted, password: null, ...changes } });
+const trustedLogin = await login(trusted.email, trusted.password);
+const fileAs = async (title) => (await call('POST', '/api/v1/claims/', { token: trustedLogin.access_token, body: { title, category_id: meals.id, amount: 120, spent_on: spentOn, submit: true } })).data;
+const held = await fileAs('Courier to the lab');
+assert.equal(held.claim.status, 'submitted', 'without the setting the claim waits for the approver');
+assert.equal((await saveTrusted(director.access_token, { auto_approve: true })).status, 403, 'an admin cannot switch it on');
+const switchedOn = await saveTrusted(superToken, { auto_approve: true });
+assert.equal(switchedOn.status, 200, JSON.stringify(switchedOn.data));
+assert.equal(switchedOn.data.auto_approve, true);
+const released = (await call('GET', `/api/v1/claims/${held.claim.id}`, { token: trustedLogin.access_token })).data;
+assert.deepEqual([released.claim.status, released.claim.decided_by_name, released.approvals.length], ['approved', null, 0], 'switching it on approves what was waiting, with nobody named as approver');
+assert.match(released.events.at(-1).note, /automatically/);
+const instant = await fileAs('Printouts');
+assert.deepEqual([instant.claim.status, instant.claim.approval_levels, instant.claim.waiting_on_id], ['approved', 0, null], 'a new claim is approved the moment it is submitted');
+assert.equal((await call('GET', '/api/v1/approvals/', { token: manager.access_token })).data.items.some((c) => c.id === instant.claim.id), false, 'and never reaches the approver\'s queue');
+assert.equal((await saveTrusted(director.access_token, {})).data.auto_approve, true, 'a save that says nothing about it leaves it on');
+const switchedOff = await saveTrusted(superToken, { auto_approve: false, is_active: false });
+assert.equal(switchedOff.data.auto_approve, false);
+log('Only a super admin can mark someone\'s claims as needing no approval; waiting claims are approved when it is switched on, new ones at once');
+
 // Daily allowance: a fixed amount that lands on a person's sheet every day, already approved; Sundays only if theirs are paid.
 const serverToday = (await call('GET', `/api/v1/admin/users/${ravi.user.id}/allowance`, { token: director.access_token })).data.today;
 const dayBefore = (isoDay, n) => new Date(Date.parse(isoDay + 'T00:00:00Z') - n * 86400000).toISOString().slice(0, 10);
