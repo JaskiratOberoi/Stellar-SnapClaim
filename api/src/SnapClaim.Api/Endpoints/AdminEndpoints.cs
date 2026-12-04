@@ -28,6 +28,16 @@ public static class AdminEndpoints
 
     public static void Map(RouteGroupBuilder api)
     {
+        // Names only, for anyone: the colleagues a person can say were at a team meal.
+        api.MapGet("/colleagues", async (HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            await using var conn = await db.Open();
+            var rows = await conn.QueryAsync<(Guid id, string full_name, string? department)>(
+                "SELECT id, full_name, department FROM app_user WHERE company_id = @companyId AND is_active AND id <> @userId ORDER BY full_name", new { companyId = me.CompanyId, userId = me.UserId });
+            return Results.Ok(new { items = rows.Select(r => new { id = r.id, full_name = r.full_name, department = r.department }) });
+        }).RequireAuthorization(Policies.User);
+
         // People list is visible to approvers too (to filter the queue); writes are admin-only.
         api.MapGet("/users", async (HttpContext http, Db db, bool? includeInactive) =>
         {
@@ -96,6 +106,34 @@ public static class AdminEndpoints
             var auto = input.AutoApprove ?? existing.AutoApprove;
             if (auto != existing.AutoApprove) me.RequireSuperAdmin();
             var allowanceChanged = allowance.DailyAllowance != before.DailyAllowance || allowance.DailyAllowanceOffsite != before.DailyAllowanceOffsite || allowance.DaSundays != before.DaSundays || allowance.DaFrom != before.DaFrom;
+            // What this save changes about the person, field by field, for the audit trail.
+            var people = (await conn.QueryAsync<(Guid id, string name)>("SELECT id, full_name FROM app_user WHERE id = ANY(@ids)", new { ids = named.Concat(chain).Distinct().ToArray() })).ToDictionary(p => p.id, p => p.name);
+            string? Order(IEnumerable<Guid> ids) => string.Join(", then ", ids.Select(i => people.TryGetValue(i, out var n) ? n : "someone")) is { Length: > 0 } s ? s : null;
+            static string? Amount(decimal? a) => a is > 0 ? a.Value.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) : null;
+            static string YesNo(bool b) => b ? "yes" : "no";
+            static string? Day(DateOnly? d) => d?.ToString("d MMM yyyy", System.Globalization.CultureInfo.InvariantCulture);
+            var changes = new List<ClaimEndpoints.Change>();
+            void Changed(string field, string label, string? was, string? now)
+            {
+                was = string.IsNullOrWhiteSpace(was) ? null : was.Trim();
+                now = string.IsNullOrWhiteSpace(now) ? null : now.Trim();
+                if (!string.Equals(was, now, field == "email" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) changes.Add(new(field, label, was, now));
+            }
+            Changed("full_name", "Name", existing.FullName, input.FullName);
+            Changed("email", "Email", existing.Email, input.Email);
+            Changed("employee_code", "Employee code", existing.EmployeeCode, input.EmployeeCode);
+            Changed("department", "Department", existing.Department, input.Department);
+            Changed("role", "Role", existing.Role, input.Role);
+            Changed("is_active", "Active", YesNo(existing.IsActive), YesNo(input.IsActive ?? existing.IsActive));
+            Changed("approvers", "Approvers", Order(named), Order(chain));
+            Changed("auto_approve", "Claims need no approval", YesNo(existing.AutoApprove), YesNo(auto));
+            Changed("daily_allowance", "Daily allowance at home", Amount(before.DailyAllowance), Amount(allowance.DailyAllowance));
+            Changed("daily_allowance_offsite", "Daily allowance offsite", Amount(before.DailyAllowanceOffsite), Amount(allowance.DailyAllowanceOffsite));
+            if (before.Any || allowance.Any)
+            {
+                Changed("da_sundays", "Paid on Sundays", YesNo(before.DaSundays), YesNo(allowance.DaSundays));
+                Changed("da_from", "Allowance starts", Day(before.Any ? before.DaFrom : null), Day(allowance.DaFrom));
+            }
             // Before the settings change, the days owed under the old ones go on the sheet, so moving the start date forward drops none.
             if (allowanceChanged && existing.IsActive) await Allowances.Fill(conn, id);
 
@@ -114,7 +152,7 @@ public static class AdminEndpoints
             var settled = auto && !existing.AutoApprove ? await Approvals.ApproveAutomatically(conn, tx, employeeId: id) : 0;
             await Audit.Log(conn, tx, http, me, input.IsActive == false && existing.IsActive ? "user.deactivate" : "user.update", "user", id,
                 $"Updated {input.FullName.Trim()}: {input.Role}{(input.IsActive == false ? ", inactive" : "")}{(existing.Role != input.Role ? $" (was {existing.Role})" : "")}{(chainChanged ? ", approvers changed" : "")}{(allowanceChanged ? allowance.Any ? $", daily allowance {allowance.DailyAllowance ?? 0:0.##} at home and {allowance.DailyAllowanceOffsite ?? 0:0.##} offsite{(allowance.DaSundays ? ", Sundays paid" : "")}, from {allowance.DaFrom:d MMM yyyy}" : ", daily allowance off" : "")}{(auto != existing.AutoApprove ? auto ? ", claims now need no approval" : ", claims now need approval again" : "")}{(finished > 0 ? $"; {finished} waiting claim(s) needed nobody else and are approved" : "")}{(settled > 0 ? $"; {settled} waiting claim(s) approved automatically" : "")}",
-                new { input.Role, approver_ids = chain, approvers_changed = chainChanged, input.IsActive, previous_role = existing.Role, claims_approved = finished + settled, auto_approve = auto,
+                new { input.Role, approver_ids = chain, approvers_changed = chainChanged, input.IsActive, previous_role = existing.Role, claims_approved = finished + settled, auto_approve = auto, changes,
                       daily_allowance = allowance.DailyAllowance, daily_allowance_offsite = allowance.DailyAllowanceOffsite, da_sundays = allowance.DaSundays, da_from = allowance.DaFrom });
             await tx.CommitAsync();
             if (allowance.On) await Allowances.Fill(conn, id);

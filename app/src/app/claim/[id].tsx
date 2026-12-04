@@ -1,25 +1,27 @@
 import { Image } from 'expo-image';
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { SymbolView } from 'expo-symbols';
-import { useCallback, useState } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { useCallback, useRef, useState } from 'react';
+import { Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
 
 import { Button } from '@/components/button';
+import { Comments } from '@/components/comments';
 import { Field } from '@/components/field';
 import { FlagList } from '@/components/flag-list';
+import { ReceiptZoom } from '@/components/receipt-zoom';
 import { Card, ErrorNote, Loading, Screen, SectionTitle } from '@/components/screen';
 import { StatCard } from '@/components/stat-card';
 import { ThemedText } from '@/components/themed-text';
 import { STATUS_ICON } from '@/constants/status';
-import { Radius, Spacing, StatusTone } from '@/constants/theme';
+import { PhoneWidth, Radius, Spacing, StatusTone } from '@/constants/theme';
 import { useRequest } from '@/hooks/use-request';
 import { useSession } from '@/hooks/use-session';
 import { useTheme } from '@/hooks/use-theme';
 import { CheckDraw } from '@/motion/check-draw';
 import { Reveal } from '@/motion/reveal';
 import { Tap } from '@/motion/tap';
-import { api, describeError, receiptImageUrl } from '@/services/api';
-import { formatDate, formatDateTime, formatMoney, formatNumber, STATUS_LABEL } from '@/services/format';
+import { api, describeError, downloadFile, receiptImageUrl } from '@/services/api';
+import { formatDate, formatDateTime, formatMoney, formatNumber, receiptFileName, STATUS_LABEL } from '@/services/format';
 import type { ClaimDetail } from '@/services/types';
 
 const EVENT_LABEL: Record<string, string> = {
@@ -38,13 +40,26 @@ const EVENT_LABEL: Record<string, string> = {
   approved: 'Approved',
   rejected: 'Rejected',
   cleared: 'Cleared at month-end',
+  commented: 'Commented',
+  replied: 'Replied to a comment',
+  receipt_downloaded: 'Downloaded the receipt',
 };
 
 export default function ClaimDetailScreen() {
   const theme = useTheme();
   const { id, sent } = useLocalSearchParams<{ id: string; sent?: string }>();
   const { user } = useSession();
-  const { data, error, loading, reload } = useRequest(() => api<ClaimDetail>(`/api/v1/claims/${id}`), [id]);
+  // Opening the claim marks its comments as read, and the screen loads again whenever it comes back into view.
+  // So the comments that were new on arrival are remembered here, and stay marked for the whole visit.
+  const fresh = useRef(new Set<string>());
+  const keepNew = (d: ClaimDetail): ClaimDetail => {
+    for (const c of d.comments ?? []) if (c.is_new) fresh.current.add(c.id);
+    return { ...d, comments: d.comments?.map((c) => ({ ...c, is_new: fresh.current.has(c.id) })) };
+  };
+  const { data, error, loading, reload, setData } = useRequest(() => api<ClaimDetail>(`/api/v1/claims/${id}`).then(keepNew), [id]);
+  const wide = useWindowDimensions().width >= PhoneWidth;
+  // Which of the claim's receipts is in the viewer.
+  const [shown, setShown] = useState(0);
   useFocusEffect(
     useCallback(() => {
       reload();
@@ -79,6 +94,10 @@ export default function ClaimDetailScreen() {
   }
 
   const { claim, lines, receipts, events } = data;
+  const comments = data.comments ?? [];
+  const receipt = receipts[Math.min(shown, receipts.length - 1)];
+  const receiptName = (i: number) => `Receipt-claim-${claim.claim_no}${receipts.length > 1 ? `-${i + 1}` : ''}`;
+  const receiptAt = receipt ? receipts.indexOf(receipt) : 0;
   const mine = claim.employee.id === user?.id;
   const p = data.permissions;
   const editable = p.can_edit;
@@ -156,6 +175,7 @@ export default function ClaimDetailScreen() {
           {claim.vendor ? <Meta label="Vendor" value={claim.vendor} /> : null}
           {claim.tax_amount > 0 ? <Meta label="Tax included" value={formatMoney(claim.tax_amount, claim.currency)} /> : null}
           {!mine ? <Meta label="Employee" value={[claim.employee.full_name, claim.employee.employee_code, claim.employee.department].filter(Boolean).join(' · ')} /> : null}
+          {claim.meal ? <Meta label="Meal" value={claim.meal.words} /> : null}
           {claim.notes ? <Meta label="Notes" value={claim.notes} /> : null}
           {allowance ? <Meta label="Paid at" value={claim.place === 'offsite' && !asked ? 'The offsite amount' : claim.amount_home == null ? 'Nothing yet' : 'The home amount'} /> : null}
           {allowance && claim.offsite_note ? <Meta label="Where" value={claim.offsite_note} /> : null}
@@ -249,26 +269,71 @@ export default function ClaimDetailScreen() {
           </ThemedText>
         ) : (
           <View style={styles.receipts}>
-            {receipts.map((r) => (
-              <Tap
-                key={r.id}
-                scale={0.95}
-                accessibilityRole="button"
-                accessibilityLabel="View receipt"
-                onPress={() => router.push({ pathname: '/receipt/[id]', params: { id: r.id } })}
-                style={[styles.thumb, { backgroundColor: theme.backgroundElement }]}>
-                {r.content_type === 'application/pdf' ? (
-                  <View style={styles.pdf}>
-                    <SymbolView name={{ ios: 'doc.richtext', android: 'picture_as_pdf', web: 'picture_as_pdf' }} size={32} tintColor={theme.textSecondary} />
-                    <ThemedText type="small" themeColor="textSecondary">
-                      PDF
-                    </ThemedText>
-                  </View>
-                ) : (
-                  <Image source={{ uri: receiptImageUrl(r.id) }} style={styles.flex} contentFit="cover" />
-                )}
-              </Tap>
-            ))}
+            {receipt.content_type === 'application/pdf' ? (
+              <View style={[styles.pdfBox, { backgroundColor: theme.backgroundElement }]}>
+                <SymbolView name={{ ios: 'doc.richtext', android: 'picture_as_pdf', web: 'picture_as_pdf' }} size={40} tintColor={theme.textSecondary} />
+                <ThemedText type="small" themeColor="textSecondary">
+                  This receipt is a PDF. Open it to read it.
+                </ThemedText>
+              </View>
+            ) : (
+              <ReceiptZoom key={receipt.id} uri={receiptImageUrl(receipt.id)} height={wide ? 560 : 420} />
+            )}
+            <View style={styles.receiptBar}>
+              <ThemedText type="small" themeColor="textSecondary" style={styles.receiptHint}>
+                {receipts.length > 1 ? `Receipt ${receiptAt + 1} of ${receipts.length}. ` : ''}
+                {receipt.content_type === 'application/pdf'
+                  ? ''
+                  : Platform.OS !== 'web'
+                    ? 'Open it full screen to look closer.'
+                    : wide
+                      ? 'Move the pointer over the receipt to zoom into the print; click to go closer.'
+                      : 'Tap the receipt to zoom in, drag to move around, tap again to zoom out.'}
+              </ThemedText>
+              <View style={styles.receiptButtons}>
+                <Button
+                  title={receipt.content_type === 'application/pdf' ? 'Open' : 'Full screen'}
+                  variant="secondary"
+                  compact
+                  icon={{ ios: 'arrow.up.left.and.arrow.down.right', android: 'open_in_full', web: 'open_in_full' }}
+                  onPress={() => router.push({ pathname: '/receipt/[id]', params: { id: receipt.id, name: receiptName(receiptAt) } })}
+                />
+                <Button
+                  title="Download"
+                  variant="secondary"
+                  compact
+                  icon={{ ios: 'square.and.arrow.down', android: 'download', web: 'download' }}
+                  loading={busy === 'download'}
+                  disabled={busy !== null}
+                  onPress={() => run('download', () => downloadFile(`/api/v1/receipts/${receipt.id}/download`, receiptFileName(receipt, receiptName(receiptAt))))}
+                />
+              </View>
+            </View>
+            {receipts.length > 1 ? (
+              <View style={styles.thumbs}>
+                {receipts.map((r, i) => (
+                  <Tap
+                    key={r.id}
+                    scale={0.95}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Show receipt ${i + 1}`}
+                    aria-selected={i === receiptAt}
+                    onPress={() => setShown(i)}
+                    style={[styles.thumb, { backgroundColor: theme.backgroundElement, borderColor: i === receiptAt ? theme.accentStrong : 'transparent' }]}>
+                    {r.content_type === 'application/pdf' ? (
+                      <View style={styles.pdf}>
+                        <SymbolView name={{ ios: 'doc.richtext', android: 'picture_as_pdf', web: 'picture_as_pdf' }} size={22} tintColor={theme.textSecondary} />
+                        <ThemedText type="caption" themeColor="textSecondary">
+                          PDF
+                        </ThemedText>
+                      </View>
+                    ) : (
+                      <Image source={{ uri: receiptImageUrl(r.id) }} style={styles.flex} contentFit="cover" />
+                    )}
+                  </Tap>
+                ))}
+              </View>
+            ) : null}
           </View>
         )}
 
@@ -290,6 +355,20 @@ export default function ClaimDetailScreen() {
                 </View>
               ))}
             </Card>
+          </>
+        ) : null}
+
+        {p.can_comment ? (
+          <>
+            <SectionTitle>{comments.length > 0 ? `Comments (${comments.length})` : 'Comments'}</SectionTitle>
+            <Comments
+              claimId={claim.id}
+              comments={comments}
+              receiptIds={receipts.map((r) => r.id)}
+              reader={mine ? 'whoever reviews this claim' : claim.employee.full_name.split(' ')[0]}
+              onPosted={(d) => setData(keepNew(d))}
+              onShowReceipt={setShown}
+            />
           </>
         ) : null}
 
@@ -372,8 +451,18 @@ export default function ClaimDetailScreen() {
                 </ThemedText>
                 <ThemedText type="small" themeColor="textSecondary">
                   {formatDateTime(e.created_at)}
-                  {e.note ? ` · ${e.note}` : ''}
+                  {e.note && !e.details?.changes?.length ? ` · ${e.note}` : ''}
                 </ThemedText>
+                {e.details?.changes?.map((c) => (
+                  <ThemedText key={c.field} type="small" themeColor="textSecondary">
+                    {c.label}: {c.from || 'empty'} → {c.to || 'empty'}
+                  </ThemedText>
+                ))}
+                {e.ip ? (
+                  <ThemedText type="caption" themeColor="textMuted">
+                    From {e.ip}
+                  </ThemedText>
+                ) : null}
               </View>
             </View>
           ))}
@@ -407,8 +496,13 @@ const styles = StyleSheet.create({
   metaLabel: { width: 120 },
   metaValue: { flex: 1 },
   hint: { paddingHorizontal: Spacing.three, paddingTop: Spacing.two },
-  receipts: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two, paddingHorizontal: Spacing.three, paddingTop: Spacing.two },
-  thumb: { width: 110, height: 140, borderRadius: Radius.medium, overflow: 'hidden' },
+  receipts: { gap: Spacing.two, paddingHorizontal: Spacing.three, paddingTop: Spacing.two },
+  pdfBox: { height: 180, borderRadius: Radius.medium, alignItems: 'center', justifyContent: 'center', gap: Spacing.two, padding: Spacing.three },
+  receiptBar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: Spacing.two },
+  receiptHint: { flexGrow: 1, flexShrink: 1, flexBasis: 220 },
+  receiptButtons: { flexDirection: 'row', gap: Spacing.two },
+  thumbs: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two },
+  thumb: { width: 64, height: 80, borderRadius: Radius.small, overflow: 'hidden', borderWidth: 2 },
   pdf: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: Spacing.one },
   lines: { gap: Spacing.two },
   line: { flexDirection: 'row', alignItems: 'center', gap: Spacing.two },

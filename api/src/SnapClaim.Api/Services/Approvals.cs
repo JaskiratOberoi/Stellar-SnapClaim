@@ -166,6 +166,14 @@ public static class Approvals
             // Nobody decided it, so decided_by stays empty; the sheets say "approved automatically".
             await conn.ExecuteAsync($"UPDATE claim SET status = 'approved', decided_by = NULL, decided_at = now(), updated_at = now(), {Allowances.GrantSql} WHERE id = @id", new { id }, tx);
             await conn.ExecuteAsync("INSERT INTO claim_event(claim_id, action, note) VALUES (@id, @action, @note)", new { id, action = asked ? "offsite_approved" : "approved", note = AutomaticNote }, tx);
+            // The company's audit trail has it too, with nobody as the one who did it.
+            await conn.ExecuteAsync("""
+                INSERT INTO audit_log(company_id, actor_id, actor_name, action, entity_type, entity_id, summary, details)
+                SELECT c.company_id, NULL, 'System', 'approval.automatic', 'claim', c.id::text,
+                       'Approved claim #' || c.claim_no || ' "' || c.title || '" of ' || e.full_name || ' for ' || trim(to_char(c.amount, 'FM999999990.00')) || ' automatically',
+                       jsonb_build_object('automatic', true, 'offsite', @asked)
+                FROM claim c JOIN app_user e ON e.id = c.employee_id WHERE c.id = @id
+                """, new { id, asked }, tx);
         }
         return waiting.Count;
     }

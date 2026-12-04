@@ -33,7 +33,7 @@ public static class ApprovalEndpoints
             var mine = list.Where(c => c.WaitingOn == me.UserId || c.WaitingOn is null).ToList();
             return Results.Ok(new
             {
-                items = list.Select(ClaimEndpoints.Shape),
+                items = await ClaimEndpoints.ShapeAll(conn, me, list),
                 total = mine.Count,
                 total_amount = mine.Sum(c => c.AskedAmount),
                 flagged = mine.Count(c => c.PolicyFlags != "[]"),
@@ -91,7 +91,7 @@ public static class ApprovalEndpoints
                                              decision_note = CASE WHEN amount_home IS NULL THEN @note ELSE decision_note END
                             WHERE id = @id
                             """, args, tx);
-                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, asked ? "offsite_rejected" : "rejected", place.Length == 0 ? note : $"{Sentence(place)} {note}");
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, asked ? "offsite_rejected" : "rejected", place.Length == 0 ? note : $"{Sentence(place)} {note}", http: http);
                     await Audit.Log(conn, tx, http, me, "approval.reject", "claim", id, $"Rejected {what}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels, offsite = asked });
                     decided.Add(id);
                     continue;
@@ -114,13 +114,13 @@ public static class ApprovalEndpoints
                 {
                     // For a day asked to be paid as offsite, approving it for good is what gives it the offsite amount.
                     await conn.ExecuteAsync($"UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now(), {Allowances.GrantSql} WHERE id = @id", args, tx);
-                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, asked ? "offsite_approved" : "approved", Said(place, null, note));
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, asked ? "offsite_approved" : "approved", Said(place, null, note), http: http);
                     await Audit.Log(conn, tx, http, me, "approval.approve", "claim", id, $"Approved {what}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels, offsite = asked });
                 }
                 else
                 {
                     await conn.ExecuteAsync("UPDATE claim SET updated_at = now() WHERE id = @id", args, tx);
-                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, "level_approved", Said(place, $"Goes to {next.ApproverName} next.", note));
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, "level_approved", Said(place, $"Goes to {next.ApproverName} next.", note), http: http);
                     await Audit.Log(conn, tx, http, me, "approval.approve_level", "claim", id, $"Approved {what} ({place}); it goes to {next.ApproverName} next", new { note, level = at, levels = claim.ApprovalLevels, next = next.ApproverName, offsite = asked });
                     forwarded.Add(new { id, to = next.ApproverName, level = next.Level });
                 }

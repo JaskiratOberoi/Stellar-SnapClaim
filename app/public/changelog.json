@@ -1,6 +1,20 @@
 {
   "releases": [
     {
+      "id": "2026-12-04-comments-zoom-audit",
+      "version": "1.11",
+      "date": "2026-12-04",
+      "title": "Zoom into receipts, comment on claims, a fuller audit trail",
+      "items": [
+        "The receipt now shows large on the claim. On a computer, move the pointer over it to zoom into the print and click to go closer; on a phone, tap to zoom and drag to move around.",
+        "Download a copy of any receipt, named after its claim.",
+        "Comments on a claim: the approver can ask about the expense or about one receipt, and the person who filed it can reply. Lists show when a claim has new comments.",
+        "A meal can be marked as a team meal, with the colleagues who were there, or a client meal, with the number of guests or their names.",
+        "The claim's history says exactly what an edit changed, from what to what.",
+        "The audit trail records comments, receipt downloads, file downloads and sign-outs too, can be narrowed to dates, opens to show what changed and from where, and exports to Excel."
+      ]
+    },
+    {
       "id": "2026-12-04-auto-approve",
       "version": "1.10",
       "date": "2026-12-04",

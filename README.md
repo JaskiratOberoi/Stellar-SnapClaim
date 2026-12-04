@@ -5,6 +5,8 @@
 - **Snap & Extract** – photograph a receipt and the vendor, date, total, tax, bill number and line items are read off it, with a suggested category. The reading happens on the server itself with an open OCR engine: no key, no outside service, no cost per receipt. With it switched off the form is simply filled by hand.
 - **Auto-Verification** – every claim is checked live against the company spending policy (per-claim and per-month caps, receipt-required threshold, submission window, duplicates). Blocking flags stop submission; warnings travel with the claim so the manager sees why.
 - **Approval in levels** – each person has their approvers in order (set under People). A claim goes to level 1, then level 2, and so on, and is approved once the last one approves; a rejection at any level sends it back. Approvers see the claims waiting at their level on phone or web and approve or reject in batches.
+- **Read the receipt, talk about the claim** – the receipt sits large on the claim and magnifies under the pointer (or a tap) so an approver can read the print without opening it; any receipt can be downloaded. Whoever filed a claim and whoever reviews it can comment on the expense or on one receipt and reply to each other. A meal can be marked as a team meal (naming at least one other employee) or a client meal (the number of guests, their names, or both).
+- **Audit trail** – every sign-in and sign-out, claim, edit (field by field, from what to what), comment, decision, download and settings change, with who, when, the address and the device. Admins filter it by kind, word and dates and export it to Excel.
 - **Month-end review** – admins get the month's roll-up by employee and category, a flagged-claims list, an export of any one person's claims (Excel and a PDF with receipts), Send to accounts, and a Close month action that clears approved claims.
 
 Direct payout / payroll sync is deliberately **not** built yet.
@@ -92,9 +94,11 @@ All under `/api/v1`, JSON snake_case, bearer JWT (access 30 min, refresh rotated
 - `categories`, `policy`, `policy/check`
 - `receipts` (multipart `file`) · `receipts/base64` · `receipts/{id}` · `receipts/{id}/image` · `receipts/{id}/extract`
 - `claims?scope=mine|team|all&status=&period=` · `claims/{id}` · `claims/{id}/submit|withdraw` · `claims/{id}/unapprove|reapprove` (a day's allowance)
+- `claims/{id}/comments` (POST: `body`, optional `receipt_id` or `parent_id` for a reply) · `receipts/{id}/download` · `colleagues` (names to pick for a team meal)
 - `approvals` · `approvals/decide`
 - `months` · `months/{period}` · `months/{period}/close`
 - `months/{period}/export/{employee}` (one person's submitted claims, each with its status) · `…/summary.xlsx` · `…/receipts.pdf`
 - `months/{period}/accounts/{employee}` (GET preview, POST send) · `…/summary.xlsx` · `…/receipts.pdf`
 - `allowance?period=` (my month) · `allowance/offsite` · `allowance/offsite/cancel`
+- `audit?prefix=&q=&from=&to=` · `audit/export.xlsx` (same filters)
 - `users` · `admin/users` · `admin/users/{id}/allowance?period=` · `admin/users/{id}/allowance/day` · `admin/categories` · `admin/policy`

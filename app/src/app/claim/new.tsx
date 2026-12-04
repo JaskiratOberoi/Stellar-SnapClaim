@@ -23,12 +23,14 @@ import { Tap } from '@/motion/tap';
 import { ApiError, api, describeError, receiptImageUrl } from '@/services/api';
 import { formatMoney, parseIsoDate, todayIso, toIso } from '@/services/format';
 import { pickFile, pickFromLibrary, snapWithCamera, uploadReceipt } from '@/services/receipts';
-import type { ClaimDetail, ClaimInput, Extraction, PolicyFlag, Receipt } from '@/services/types';
+import type { ClaimDetail, ClaimInput, Colleague, Extraction, PolicyFlag, Receipt } from '@/services/types';
 
 type Line = { key: number; description: string; quantity: string; amount: string };
 
 let lineKey = 0;
 const newLine = (description = '', quantity = '', amount = ''): Line => ({ key: ++lineKey, description, quantity, amount });
+/** "Mr Rao, Ms Iyer" as two names. */
+const namesIn = (text: string) => text.split(/[,;\n]/).map((s) => s.trim()).filter(Boolean);
 
 export default function NewClaimScreen() {
   const theme = useTheme();
@@ -54,6 +56,15 @@ export default function NewClaimScreen() {
   const [tax, setTax] = useState('');
   const [notes, setNotes] = useState('');
   const [lines, setLines] = useState<Line[]>([]);
+  // A meal only: whether it was shared, and with whom. A team meal names colleagues; a client meal gives a head count, names, or both.
+  const [mealKind, setMealKind] = useState<'team' | 'client' | null>(null);
+  const [team, setTeam] = useState<{ id: string; name: string }[]>([]);
+  const [otherNames, setOtherNames] = useState('');
+  const [clientPax, setClientPax] = useState('');
+  const [clientNames, setClientNames] = useState('');
+  const [colleagues, setColleagues] = useState<Colleague[] | null>(null);
+  // Whose claim it is, when editing: they are not their own company at the meal.
+  const [ownerId, setOwnerId] = useState<string | null>(null);
   const [flags, setFlags] = useState<PolicyFlag[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState<'draft' | 'submit' | null>(null);
@@ -77,6 +88,19 @@ export default function NewClaimScreen() {
         setLines(d.lines.map((l) => newLine(l.description, l.quantity === null ? '' : String(l.quantity), String(l.amount))));
         setReceipts(d.receipts);
         setCanSubmit(d.permissions.can_submit);
+        setOwnerId(d.claim.employee.id);
+        const meal = d.claim.meal;
+        if (meal) {
+          const typed = meal.people.filter((p) => !p.id).map((p) => p.name).join(', ');
+          setMealKind(meal.kind);
+          if (meal.kind === 'team') {
+            setTeam(meal.people.flatMap((p) => (p.id ? [{ id: p.id, name: p.name }] : [])));
+            setOtherNames(typed);
+          } else {
+            setClientPax(meal.pax ? String(meal.pax) : '');
+            setClientNames(typed);
+          }
+        }
       })
       .catch((err) => {
         if (!cancelled) setError(describeError(err));
@@ -88,6 +112,29 @@ export default function NewClaimScreen() {
       cancelled = true;
     };
   }, [editing, id]);
+
+  // The people to pick from load the first time the claim is a meal.
+  const isMeal = categories.find((c) => c.id === categoryId)?.code === 'meals';
+  const needColleagues = isMeal && colleagues === null;
+  useEffect(() => {
+    if (!needColleagues) return;
+    let cancelled = false;
+    api<{ items: Colleague[] }>('/api/v1/colleagues')
+      .then((r) => {
+        if (!cancelled) setColleagues(r.items);
+      })
+      .catch(() => {
+        // Without the list, names can still be typed.
+        if (!cancelled) setColleagues([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needColleagues]);
+  // Everyone who can be picked: the company, less the claimant, plus anyone already on the claim who is not in that list.
+  const listed = (colleagues ?? []).filter((c) => c.id !== ownerId).map((c) => ({ id: c.id, name: c.full_name }));
+  const pickable = [...listed, ...team.filter((t) => !listed.some((c) => c.id === t.id))];
+  const mealTone = CategoryTone.meals ?? 'orange';
 
   const parsedAmount = Number(amount.replace(/[^\d.]/g, '')) || 0;
   const parsedTax = Number(tax.replace(/[^\d.]/g, '')) || 0;
@@ -162,6 +209,12 @@ export default function NewClaimScreen() {
     if (!title.trim()) return setError('Give the claim a title');
     if (parsedAmount <= 0) return setError('Enter the amount');
     if (!spentDate) return setError('Enter the date as DD/MM/YYYY');
+    const meal = isMeal ? mealKind : null;
+    const others = namesIn(otherNames);
+    const clients = namesIn(clientNames);
+    const pax = Math.floor(Number(clientPax.replace(/[^\d]/g, ''))) || 0;
+    if (meal === 'team' && team.length + others.length === 0) return setError('A team meal needs at least one other employee who was there. Pick them, or type their name.');
+    if (meal === 'client' && pax === 0 && clients.length === 0) return setError('A client meal needs the number of client guests, or their names.');
     const input: ClaimInput = {
       title: title.trim(),
       category_id: categoryId,
@@ -176,6 +229,9 @@ export default function NewClaimScreen() {
         .map((l) => ({ description: l.description.trim(), quantity: l.quantity ? Number(l.quantity) : null, unit_price: null, amount: Number(l.amount) || 0 })),
       receipt_ids: receipts.map((r) => r.id),
       submit,
+      meal_kind: meal,
+      meal_people: meal === 'team' ? [...team.map((t) => ({ id: t.id })), ...others.map((name) => ({ name }))] : meal === 'client' ? clients.map((name) => ({ name })) : [],
+      meal_pax: meal === 'client' && pax > 0 ? pax : null,
     };
     setSaving(submit ? 'submit' : 'draft');
     try {
@@ -298,6 +354,47 @@ export default function NewClaimScreen() {
                   </ScrollView>
                 )}
               </View>
+              {isMeal ? (
+                <Reveal y={6}>
+                  <View style={styles.meal}>
+                    <ThemedText type="label" themeColor="textSecondary">
+                      Who was the meal for?
+                    </ThemedText>
+                    <View style={[styles.chips, styles.chipsWrapped]}>
+                      <Chip label="Just me" tone={mealTone} icon={{ ios: 'person.fill', android: 'person', web: 'person' }} selected={mealKind === null} onPress={() => setMealKind(null)} />
+                      <Chip label="Team meal" tone={mealTone} icon={{ ios: 'person.3.fill', android: 'groups', web: 'groups' }} selected={mealKind === 'team'} onPress={() => setMealKind('team')} />
+                      <Chip label="Client meal" tone={mealTone} icon={{ ios: 'briefcase.fill', android: 'business_center', web: 'business_center' }} selected={mealKind === 'client'} onPress={() => setMealKind('client')} />
+                    </View>
+                    {mealKind === 'team' ? (
+                      <View style={styles.mealBlock}>
+                        <ThemedText type="small" themeColor="textSecondary">
+                          Pick everyone else from the company who was there. At least one name is needed.
+                        </ThemedText>
+                        {colleagues === null ? (
+                          <ActivityIndicator color={theme.accent} style={styles.mealWait} />
+                        ) : pickable.length > 0 ? (
+                          <View style={[styles.chips, styles.chipsWrapped]}>
+                            {pickable.map((c) => {
+                              const on = team.some((t) => t.id === c.id);
+                              return <Chip key={c.id} label={c.name} selected={on} onPress={() => setTeam((prev) => (on ? prev.filter((t) => t.id !== c.id) : [...prev, c]))} />;
+                            })}
+                          </View>
+                        ) : null}
+                        <Field label="Anyone not in the list" value={otherNames} onChangeText={setOtherNames} placeholder="Names, separated by commas" autoCapitalize="words" />
+                      </View>
+                    ) : null}
+                    {mealKind === 'client' ? (
+                      <View style={styles.mealBlock}>
+                        <ThemedText type="small" themeColor="textSecondary">
+                          Give the number of client guests, their names, or both.
+                        </ThemedText>
+                        <Field label="Number of client guests" value={clientPax} onChangeText={setClientPax} placeholder="e.g. 3" keyboardType="number-pad" maxLength={3} />
+                        <Field label="Client names" value={clientNames} onChangeText={setClientNames} placeholder="Names, separated by commas" autoCapitalize="words" />
+                      </View>
+                    ) : null}
+                  </View>
+                </Reveal>
+              ) : null}
               <Field label="Vendor" value={vendor} onChangeText={setVendor} placeholder="Who you paid" flashKey={filled} flashDelay={80} />
               <FieldGroup>
                 <Field label="Date" value={spentOn} onChangeText={setSpentOn} placeholder="DD/MM/YYYY" error={dateError} keyboardType="numbers-and-punctuation" flashKey={filled} flashDelay={160} />
@@ -387,6 +484,9 @@ const styles = StyleSheet.create({
   chipScroll: { flexGrow: 0 },
   chips: { flexDirection: 'row', gap: Spacing.two, paddingVertical: Spacing.one },
   chipsWrapped: { flexWrap: 'wrap' },
+  meal: { gap: Spacing.one },
+  mealBlock: { gap: Spacing.two, paddingTop: Spacing.one },
+  mealWait: { alignSelf: 'flex-start', paddingVertical: Spacing.two },
   hint: { paddingHorizontal: Spacing.three, paddingTop: Spacing.two, lineHeight: 20 },
   lineRow: { flexDirection: 'row', alignItems: 'flex-end', gap: Spacing.two },
   lineDesc: { flex: 3 },

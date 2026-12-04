@@ -89,6 +89,31 @@ public static class ReceiptEndpoints
             return Results.File(data!, row.ContentType);
         }).RequireAuthorization(Policies.User);
 
+        // The receipt as a file to keep, named after its claim. Looking at a receipt is not recorded; taking a copy is.
+        g.MapGet("/{id:guid}/download", async (Guid id, HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            await using var conn = await db.Open();
+            var row = await conn.QuerySingleOrDefaultAsync<ReceiptRow>(ReceiptSql + " WHERE id = @id AND company_id = @companyId", new { id, companyId = me.CompanyId })
+                ?? throw ApiException.NotFound("Receipt");
+            await RequireCanSee(conn, me, row);
+            var data = await conn.ExecuteScalarAsync<byte[]>("SELECT data FROM receipt WHERE id = @id", new { id });
+            var ext = row.ContentType switch { "application/pdf" => "pdf", "image/png" => "png", "image/webp" => "webp", "image/gif" => "gif", _ => "jpg" };
+            var name = $"Receipt-{id.ToString()[..8]}.{ext}";
+            var about = "a receipt not yet on a claim";
+            if (row.ClaimId is { } claimId)
+            {
+                var no = await conn.ExecuteScalarAsync<long>("SELECT claim_no FROM claim WHERE id = @claimId", new { claimId });
+                var order = (await conn.QueryAsync<Guid>("SELECT id FROM receipt WHERE claim_id = @claimId ORDER BY created_at, id", new { claimId })).ToList();
+                var nth = order.IndexOf(id) + 1;
+                name = order.Count > 1 ? $"Receipt-claim-{no}-{nth}.{ext}" : $"Receipt-claim-{no}.{ext}";
+                about = order.Count > 1 ? $"receipt {nth} of {order.Count} of claim #{no}" : $"the receipt of claim #{no}";
+                await ClaimEndpoints.Event(conn, null, claimId, me.UserId, "receipt_downloaded", order.Count > 1 ? $"Receipt {nth} of {order.Count}." : null, new { receipt_id = id }, http);
+            }
+            await Audit.Log(conn, null, http, me, "receipt.download", "receipt", id, $"Downloaded {about}", new { claim_id = row.ClaimId, file = name });
+            return Results.File(data!, row.ContentType, name);
+        }).RequireAuthorization(Policies.User);
+
         // Re-run extraction (key added later, or a transient failure).
         g.MapPost("/{id:guid}/extract", async (Guid id, HttpContext http, Db db, ReceiptExtractor extractor, CancellationToken ct) =>
         {

@@ -140,6 +140,79 @@ const image = await call('GET', `/api/v1/receipts/${receipt.id}/image`, { token:
 assert.equal(image.status, 200);
 log(`Manager can open the receipt image (${image.data.byteLength} bytes)`);
 
+// Comments: the approver asks about a receipt, the submitter answers; each sees what is new to them.
+const say = (token, body) => call('POST', `/api/v1/claims/${claim.id}/comments`, { token, body });
+const listed = async (token, path) => (await call('GET', path, { token })).data.items.find((c) => c.id === claim.id);
+assert.equal((await say(anita.access_token, { body: 'Not mine to see' })).status, 403, 'someone who cannot see the claim cannot comment on it');
+assert.equal((await say(manager.access_token, { body: '   ' })).status, 400);
+assert.equal((await say(manager.access_token, { body: 'About another receipt', receipt_id: '00000000-0000-0000-0000-000000000001' })).status, 400, 'a comment can only be about a receipt on the claim');
+const question = await say(manager.access_token, { body: 'Who was at this lunch?', receipt_id: receipt.id });
+assert.equal(question.status, 200, JSON.stringify(question.data));
+assert.deepEqual(question.data.comments.map((m) => [m.author_tag, m.receipt_id, m.mine, m.is_new]), [['approver', receipt.id, true, false]]);
+assert.deepEqual(((c) => [c.comments, c.unread_comments])(await listed(ravi.access_token, '/api/v1/claims/?scope=mine')), [1, 1], 'the submitter\'s list shows one new comment');
+const read = (await call('GET', `/api/v1/claims/${claim.id}`, { token: ravi.access_token })).data;
+assert.equal(read.comments[0].is_new, true, 'opening the claim shows it as new');
+assert.equal((await listed(ravi.access_token, '/api/v1/claims/?scope=mine')).unread_comments, 0, 'and after that it is read');
+const answer = await say(ravi.access_token, { body: 'The Delhi team, three of us.', parent_id: read.comments[0].id });
+assert.deepEqual(answer.data.comments.map((m) => [m.author_tag, m.parent_id]), [['approver', null], ['submitter', read.comments[0].id]], 'a reply hangs under the comment it answers');
+assert.equal((await listed(manager.access_token, '/api/v1/approvals/')).unread_comments, 1, 'the approver\'s queue shows the reply as new');
+assert.deepEqual(answer.data.events.filter((e) => /commented|replied/.test(e.action)).map((e) => e.action), ['commented', 'replied'], 'both are in the claim\'s history');
+log('Approver asked about a receipt and the submitter replied; each list shows what is new, and an outsider cannot comment');
+
+// An edit records what changed, field by field; here the approver corrects the vendor.
+const corrected = await call('PUT', `/api/v1/claims/${claim.id}`, {
+  token: manager.access_token,
+  body: {
+    title: 'Client lunch', category_id: meals.id, vendor: 'Saravana Bhavan, CP', spent_on: spentOn, amount: 1800, tax_amount: 86, notes: 'Lunch with the Delhi team',
+    lines: [{ description: 'Thali x3', quantity: 3, unit_price: 500, amount: 1500 }, { description: 'Coffee', quantity: 3, amount: 300 }], receipt_ids: [receipt.id],
+  },
+});
+assert.equal(corrected.status, 200, JSON.stringify(corrected.data));
+assert.equal(corrected.data.receipts.length, 1, 'the receipt stays on the claim when an approver saves it');
+const vendorEdit = corrected.data.events.at(-1);
+assert.equal(vendorEdit.action, 'updated');
+assert.deepEqual(vendorEdit.details.changes, [{ field: 'vendor', label: 'Vendor', from: 'Saravana Bhavan', to: 'Saravana Bhavan, CP' }], 'only the vendor changed, and the record says from what to what');
+log(`Approver corrected the vendor; the history records "${vendorEdit.details.changes[0].from}" -> "${vendorEdit.details.changes[0].to}"`);
+
+// A copy of the receipt to keep, named after its claim; taking one is recorded.
+const copy = await call('GET', `/api/v1/receipts/${receipt.id}/download`, { token: manager.access_token });
+assert.equal(copy.status, 200);
+assert.ok(copy.headers.get('content-disposition').includes(`Receipt-claim-${claim.claim_no}.png`), copy.headers.get('content-disposition'));
+assert.equal(copy.data.byteLength, png.length, 'the copy is the file that was uploaded');
+assert.equal((await call('GET', `/api/v1/receipts/${receipt.id}/download`, { token: anita.access_token })).status, 403);
+log(`Receipt downloads as Receipt-claim-${claim.claim_no}.png; another employee is refused`);
+
+// The audit trail has all of it, can be narrowed to this claim or to dates, and comes away as an Excel sheet.
+const trail = (await call('GET', `/api/v1/audit/?q=${claim.id}&limit=200`, { token: director.access_token })).data;
+for (const action of ['claim.create', 'claim.submit', 'claim.comment', 'claim.edit_as_approver'])
+  assert.ok(trail.items.some((e) => e.action === action), `the audit trail has ${action} for this claim`);
+assert.deepEqual(trail.items.find((e) => e.action === 'claim.edit_as_approver').details.changes.map((c) => c.field), ['vendor']);
+assert.ok((await call('GET', `/api/v1/audit/?q=${receipt.id}`, { token: director.access_token })).data.items.some((e) => e.action === 'receipt.download'), 'and the download');
+const tomorrow = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
+assert.equal((await call('GET', `/api/v1/audit/?from=${tomorrow}`, { token: director.access_token })).data.total, 0, 'nothing is dated after today');
+const auditSheet = await call('GET', `/api/v1/audit/export.xlsx?q=${claim.id}`, { token: director.access_token });
+assert.equal(auditSheet.status, 200);
+assert.equal(Buffer.from(auditSheet.data).subarray(0, 2).toString('latin1'), 'PK', 'the export is a real Excel file');
+assert.equal((await call('GET', '/api/v1/audit/export.xlsx', { token: manager.access_token })).status, 403);
+log(`Audit trail: ${trail.total} entries for this claim, narrowed by date, exported as Excel (${Math.round(auditSheet.data.byteLength / 1024)} KB)`);
+
+// Meals: a team meal names at least one other employee; a client meal gives the number of guests or their names.
+const colleagues = (await call('GET', '/api/v1/colleagues', { token: ravi.access_token })).data.items;
+assert.ok(colleagues.some((p) => p.id === anita.user.id) && !colleagues.some((p) => p.id === ravi.user.id), 'colleagues are everyone but oneself');
+const meal = (body) => call('POST', '/api/v1/claims/', { token: ravi.access_token, body: { title: 'Team dinner', category_id: meals.id, amount: 150, spent_on: spentOn, ...body } });
+assert.equal((await meal({ meal_kind: 'team' })).status, 400, 'a team meal with nobody else named is refused');
+assert.equal((await meal({ meal_kind: 'team', meal_people: [{ id: ravi.user.id }] })).status, 400, 'oneself does not count');
+assert.equal((await meal({ meal_kind: 'client' })).status, 400, 'a client meal with neither a count nor a name is refused');
+const team = await meal({ meal_kind: 'team', meal_people: [{ id: anita.user.id }, { name: 'Vikram from the Pune office' }] });
+assert.equal(team.status, 201, JSON.stringify(team.data));
+assert.equal(team.data.claim.meal.words, `Team meal with ${anita.user.full_name}, Vikram from the Pune office`);
+const withClient = await meal({ meal_kind: 'client', meal_pax: 3, meal_people: [{ name: 'Mr Rao' }] });
+assert.equal(withClient.data.claim.meal.words, 'Client meal, 3 guests: Mr Rao');
+const notAMeal = await call('POST', '/api/v1/claims/', { token: ravi.access_token, body: { title: 'Cab', category_id: cats.data.items.find((c) => c.code === 'travel').id, amount: 150, spent_on: spentOn, meal_kind: 'team', meal_people: [{ id: anita.user.id }] } });
+assert.equal(notAMeal.data.claim.meal, null, 'only a meal has company to record');
+for (const made of [team, withClient, notAMeal]) assert.equal((await call('DELETE', `/api/v1/claims/${made.data.claim.id}`, { token: ravi.access_token })).status, 204);
+log(`Team meal: "${team.data.claim.meal.words}". Client meal: "${withClient.data.claim.meal.words}". Neither is accepted without its people`);
+
 // Level 2 cannot go first.
 const early = await call('GET', '/api/v1/approvals/', { token: director.access_token });
 assert.ok(!early.data.items.some((c) => c.id === claim.id), 'the claim is not in the second approver\'s queue yet');

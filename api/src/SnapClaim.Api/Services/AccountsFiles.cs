@@ -93,7 +93,7 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
         {
             w.Cell(row, 1).Value = l.SpentOn.ToDateTime(TimeOnly.MinValue);
             w.Cell(row, 1).Style.DateFormat.Format = "dd-mmm-yyyy";
-            w.Cell(row, 2).Value = string.IsNullOrWhiteSpace(l.Vendor) ? l.Title : $"{l.Title} ({l.Vendor})";
+            w.Cell(row, 2).Value = (string.IsNullOrWhiteSpace(l.Vendor) ? l.Title : $"{l.Title} ({l.Vendor})") + (l.Meal is null ? "" : $". {l.Meal}");
             w.Cell(row, 3).Value = l.Category;
             w.Cell(row, 4).Value = l.Amount;
             if (all)
@@ -452,6 +452,16 @@ public sealed partial class AccountsFiles(ILogger<AccountsFiles> log)
             if (i % 2 == 1) y += 15;
         }
         if (facts.Count % 2 == 1) y += 15;
+        if (l.Meal is not null)
+        {
+            g.DrawString("Meal", type.Label, muted, new XPoint(Margin, y));
+            foreach (var part in Wrap(g, l.Meal, type.Body, width - 52, 2))
+            {
+                g.DrawString(part, type.Body, ink, new XPoint(Margin + 52, y));
+                y += 12.5;
+            }
+            y += 2.5;
+        }
         if (l.Status == "rejected" && !string.IsNullOrWhiteSpace(l.DecisionNote))
         {
             g.DrawString("Reason", type.Label, muted, new XPoint(Margin, y));

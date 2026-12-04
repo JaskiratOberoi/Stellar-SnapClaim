@@ -186,6 +186,7 @@ public static partial class ReportEndpoints
             CheckPeriod(period);
             await using var conn = await db.Open();
             var s = await summaries.Load(conn, me.CompanyId, employeeId, period) ?? throw ApiException.NotFound("Employee");
+            await Audit.Log(conn, null, http, me, "accounts.download", "user", employeeId, $"Downloaded the Excel summary of {s.Employee.FullName}'s {period} approved claims", new { period, claims = s.Lines.Count });
             return Results.File(files.Workbook(s, me.Name), AccountsFiles.XlsxType, AccountsFiles.XlsxName(s));
         });
 
@@ -195,6 +196,7 @@ public static partial class ReportEndpoints
             CheckPeriod(period);
             await using var conn = await db.Open();
             var s = await summaries.Load(conn, me.CompanyId, employeeId, period) ?? throw ApiException.NotFound("Employee");
+            await Audit.Log(conn, null, http, me, "accounts.download", "user", employeeId, $"Downloaded the receipts PDF of {s.Employee.FullName}'s {period} approved claims", new { period, claims = s.Lines.Count });
             return Results.File(await files.Pdf(conn, s, me.Name), AccountsFiles.PdfType, AccountsFiles.PdfName(s));
         });
 
@@ -246,7 +248,7 @@ public static partial class ReportEndpoints
             foreach (var id in ids)
             {
                 await conn.ExecuteAsync("UPDATE claim SET status = 'cleared', cleared_by = @userId, cleared_at = now(), updated_at = now() WHERE id = @id", new { id, userId = me.UserId }, tx);
-                await ClaimEndpoints.Event(conn, tx, id, me.UserId, "cleared", req?.Note?.Trim());
+                await ClaimEndpoints.Event(conn, tx, id, me.UserId, "cleared", req?.Note?.Trim(), http: http);
             }
             var totals = await conn.QuerySingleAsync<(int n, decimal amount)>("SELECT count(*)::int, coalesce(sum(amount), 0) FROM claim WHERE company_id = @companyId AND period = @period AND status = 'cleared'", new { companyId = me.CompanyId, period }, tx);
             var pending = await conn.ExecuteScalarAsync<int>("SELECT count(*) FROM claim WHERE company_id = @companyId AND period = @period AND status = 'submitted'", new { companyId = me.CompanyId, period }, tx);

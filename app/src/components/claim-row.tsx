@@ -45,6 +45,7 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
   // In an approver's queue it is a day someone asks to have paid as offsite: say where they went, and show the amount asked for.
   const asked = allowance && claim.offsite_status === 'requested';
   const offsite = allowance && (asked || claim.place === 'offsite');
+  const unread = claim.unread_comments ?? 0;
   const meta = (allowance
     ? [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), offsite ? claim.offsite_note : 'Added automatically']
     : [showEmployee ? claim.employee.full_name : null, formatDate(claim.spent_on), claim.category?.name ?? 'Uncategorised', claim.vendor, claim.receipt_count === 0 ? 'No receipt' : null]
@@ -87,6 +88,14 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
               <SymbolView name={{ ios: 'exclamationmark.triangle.fill', android: 'warning', web: 'warning' }} size={13} tintColor={theme.warning} />
               <ThemedText type="caption" style={{ color: theme.warning, fontWeight: 600, flexShrink: 1 }} numberOfLines={1}>
                 {claim.policy_flags.length === 1 ? claim.policy_flags[0].message : `${claim.policy_flags.length} policy flags`}
+              </ThemedText>
+            </View>
+          ) : null}
+          {claim.comments ? (
+            <View style={styles.flag}>
+              <SymbolView name={{ ios: 'bubble.left.fill', android: 'chat_bubble', web: 'chat_bubble' }} size={13} tintColor={unread ? theme.accentStrong : theme.textMuted} />
+              <ThemedText type="caption" style={{ color: unread ? theme.accentStrong : theme.textMuted, fontWeight: unread ? 600 : 400 }} numberOfLines={1}>
+                {unread ? `${unread} new ${unread === 1 ? 'comment' : 'comments'}` : `${claim.comments} ${claim.comments === 1 ? 'comment' : 'comments'}`}
               </ThemedText>
             </View>
           ) : null}

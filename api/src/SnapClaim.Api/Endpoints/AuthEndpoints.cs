@@ -126,11 +126,13 @@ public static class AuthEndpoints
             return Results.Ok(session);
         }).AllowAnonymous();
 
-        g.MapPost("/logout", async (RefreshRequest req, Db db) =>
+        g.MapPost("/logout", async (RefreshRequest req, HttpContext http, Db db) =>
         {
             await using var conn = await db.Open();
-            await conn.ExecuteAsync("UPDATE refresh_token SET revoked_at = now() WHERE token_hash = @hash AND revoked_at IS NULL",
-                new { hash = JwtIssuer.Sha256(req.RefreshToken ?? "") });
+            var hash = JwtIssuer.Sha256(req.RefreshToken ?? "");
+            var revoked = await conn.ExecuteAsync("UPDATE refresh_token SET revoked_at = now() WHERE token_hash = @hash AND revoked_at IS NULL", new { hash });
+            if (revoked > 0 && await conn.QuerySingleOrDefaultAsync<UserRow>(UserSql + " WHERE u.id = (SELECT user_id FROM refresh_token WHERE token_hash = @hash)", new { hash }) is { } who)
+                await Audit.Log(conn, null, http, who.CompanyId, who.Id, who.FullName, "auth.logout", "session", who.Id, "Signed out");
             return Results.NoContent();
         }).AllowAnonymous();
 

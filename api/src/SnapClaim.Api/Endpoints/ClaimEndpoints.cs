@@ -13,7 +13,9 @@ public static class ClaimEndpoints
 
     public sealed record ClaimInput(
         string Title, Guid? CategoryId, string? Vendor, DateOnly SpentOn, string? Currency, decimal Amount, decimal? TaxAmount,
-        string? Notes, List<LineInput>? Lines, List<Guid>? ReceiptIds, bool Submit = false);
+        string? Notes, List<LineInput>? Lines, List<Guid>? ReceiptIds, bool Submit = false,
+        // Meals only: "team" with the colleagues who were there, or "client" with the number of guests, their names, or both.
+        string? MealKind = null, List<MealPerson>? MealPeople = null, int? MealPax = null);
 
     public sealed record UnapproveRequest(string? Note);
 
@@ -24,6 +26,11 @@ public static class ClaimEndpoints
         /// <summary>'expense' for a claim someone filed; 'allowance' for one day's daily allowance, which the server adds already approved.</summary>
         public string Kind { get; set; } = "expense";
         public bool IsAllowance => Kind == Allowances.Kind;
+        /// <summary>Who a meal was with: a team meal's colleagues, or a client meal's guests.</summary>
+        public string? MealKind { get; set; }
+        public string MealPeople { get; set; } = "[]";
+        public int? MealPax { get; set; }
+        public MealOf Meal => MealOf.Read(MealKind, MealPeople, MealPax);
         /// <summary>An allowance entry: what it is paid at, what it is worth at the home amount (null if the day has none), and the person's ask to have it paid as offsite.</summary>
         public string Place { get; set; } = "home";
         public decimal? AmountHome { get; set; }
@@ -88,10 +95,55 @@ public static class ClaimEndpoints
         public string? Note { get; set; }
         public string? ActorName { get; set; }
         public DateTime CreatedAt { get; set; }
+        /// <summary>What exactly changed, as JSON: {"changes": [{field, label, from, to}]} for an edit.</summary>
+        public string Details { get; set; } = "{}";
+        public string? Ip { get; set; }
+    }
+
+    /// <summary>One field of a record before and after an edit, in words a person reads.</summary>
+    public sealed record Change(string Field, string Label, string? From, string? To);
+
+    public sealed record CommentInput(string? Body, Guid? ReceiptId, Guid? ParentId);
+
+    public sealed class CommentRow
+    {
+        public Guid Id { get; set; }
+        public Guid AuthorId { get; set; }
+        public string AuthorName { get; set; } = "";
+        public string AuthorRole { get; set; } = "";
+        public bool ByClaimant { get; set; }
+        public bool ByApprover { get; set; }
+        public string Body { get; set; } = "";
+        public Guid? ReceiptId { get; set; }
+        public Guid? ParentId { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    /// <summary>How many comments a claim has, and how many of them the caller has not seen.</summary>
+    public readonly record struct Talk(int Total, int Unread);
+
+    public static async Task<Dictionary<Guid, Talk>> CommentCounts(NpgsqlConnection conn, Guid userId, IEnumerable<Guid> claimIds)
+    {
+        var ids = claimIds.ToArray();
+        if (ids.Length == 0) return [];
+        var rows = await conn.QueryAsync<(Guid claim_id, int total, int unread)>("""
+            SELECT m.claim_id, count(*)::int AS total,
+                   count(*) FILTER (WHERE m.author_id <> @userId AND (s.seen_at IS NULL OR m.created_at > s.seen_at))::int AS unread
+            FROM claim_comment m LEFT JOIN claim_comment_seen s ON s.claim_id = m.claim_id AND s.user_id = @userId
+            WHERE m.claim_id = ANY(@ids) GROUP BY m.claim_id
+            """, new { userId, ids });
+        return rows.ToDictionary(r => r.claim_id, r => new Talk(r.total, r.unread));
+    }
+
+    /// <summary>A list of claims as the app reads it, each with its comment counts for the caller.</summary>
+    public static async Task<List<object>> ShapeAll(NpgsqlConnection conn, Current me, IReadOnlyList<ClaimRow> rows)
+    {
+        var talk = await CommentCounts(conn, me.UserId, rows.Select(r => r.Id));
+        return rows.Select(r => Shape(r, talk.TryGetValue(r.Id, out var t) ? t : default)).ToList();
     }
 
     public const string ClaimSql = """
-        SELECT c.id, c.claim_no, c.kind, c.place, c.amount_home, c.offsite_status, c.offsite_amount, c.offsite_note, c.offsite_reply, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department, e.role::text AS employee_role,
+        SELECT c.id, c.claim_no, c.kind, c.meal_kind, c.meal_people::text AS meal_people, c.meal_pax, c.place, c.amount_home, c.offsite_status, c.offsite_amount, c.offsite_note, c.offsite_reply, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department, e.role::text AS employee_role,
                c.title, c.category_id, k.code AS category_code, k.name AS category_name, c.vendor, c.spent_on, c.period,
                c.currency, c.amount, c.tax_amount, c.notes, c.status::text AS status, c.policy_flags::text AS policy_flags,
                c.submitted_at, c.decided_by, d.full_name AS decided_by_name, c.decided_at, c.decision_note, c.cleared_at,
@@ -115,7 +167,9 @@ public static class ClaimEndpoints
     /// <summary>Claims in which the caller is one of the approvers, at any level.</summary>
     public const string ApproverOf = "EXISTS (SELECT 1 FROM claim_approval s WHERE s.claim_id = c.id AND s.approver_id = @userId)";
 
-    public static object Shape(ClaimRow c) => new
+    public static object Shape(ClaimRow c) => Shape(c, default);
+
+    public static object Shape(ClaimRow c, Talk talk) => new
     {
         id = c.Id, claim_no = c.ClaimNo, kind = c.Kind,
         place = c.Place, amount_home = c.AmountHome, offsite_status = c.OffsiteStatus, offsite_amount = c.OffsiteAmount, offsite_note = c.OffsiteNote, offsite_reply = c.OffsiteReply,
@@ -124,10 +178,12 @@ public static class ClaimEndpoints
         category = c.CategoryId is null ? null : new { id = c.CategoryId, code = c.CategoryCode, name = c.CategoryName },
         vendor = c.Vendor, spent_on = c.SpentOn, period = c.Period, currency = c.Currency, amount = c.Amount, tax_amount = c.TaxAmount,
         notes = c.Notes, status = c.Status,
+        meal = c.MealKind is null ? null : new { kind = c.MealKind, people = JsonDocument.Parse(c.MealPeople).RootElement.Clone(), pax = c.MealPax, words = c.Meal.Words },
         policy_flags = JsonDocument.Parse(c.PolicyFlags).RootElement.Clone(),
         submitted_at = c.SubmittedAt, decided_by_name = c.DecidedByName, decided_at = c.DecidedAt, decision_note = c.DecisionNote,
         cleared_at = c.ClearedAt, receipt_count = c.ReceiptCount,
         approval_levels = c.ApprovalLevels, waiting_level = c.WaitingLevel, waiting_on_id = c.WaitingOn, waiting_on_name = c.WaitingOnName,
+        comments = talk.Total, unread_comments = talk.Unread,
         created_at = c.CreatedAt, updated_at = c.UpdatedAt,
     };
 
@@ -164,7 +220,7 @@ public static class ClaimEndpoints
             var sqlWhere = " WHERE " + string.Join(" AND ", where);
             var total = await conn.ExecuteScalarAsync<int>("SELECT count(*) FROM claim c JOIN app_user e ON e.id = c.employee_id" + sqlWhere, args);
             var rows = await conn.QueryAsync<ClaimRow>(ClaimSql + sqlWhere + " ORDER BY c.spent_on DESC, c.claim_no DESC LIMIT @take OFFSET @skip", args);
-            return Results.Ok(new { items = rows.Select(Shape), total });
+            return Results.Ok(new { items = await ShapeAll(conn, me, rows.ToList()), total });
         }).RequireAuthorization(Policies.User);
 
         g.MapGet("/{id:guid}", async (Guid id, HttpContext http, Db db) =>
@@ -188,7 +244,8 @@ public static class ClaimEndpoints
                 """, new { companyId = me.CompanyId, userId = me.UserId, title = input.Title.Trim(), input.CategoryId, vendor = input.Vendor?.Trim(), input.SpentOn, currency, input.Amount, tax = input.TaxAmount ?? 0, notes = input.Notes?.Trim() }, tx);
             await SaveLines(conn, tx, id, input.Lines);
             await AttachReceipts(conn, tx, me, id, input.ReceiptIds);
-            await Event(conn, tx, id, me.UserId, "created", null);
+            await SaveMeal(conn, tx, id, await MealOf.From(conn, tx, me.CompanyId, me.UserId, input.CategoryId, input.MealKind, input.MealPeople, input.MealPax));
+            await Event(conn, tx, id, me.UserId, "created", null, null, http);
             await Audit.Log(conn, tx, http, me, "claim.create", "claim", id, $"Created claim \"{input.Title.Trim()}\" for {input.Amount:0.##}", new { input.Amount, input.SpentOn, input.CategoryId });
             if (input.Submit) await Submit(conn, tx, me, id, http);
             await tx.CommitAsync();
@@ -212,6 +269,9 @@ public static class ClaimEndpoints
                     ? ApiException.Conflict("not_editable", $"A {claim.Status} claim cannot be edited after submission; withdraw it first")
                     : ApiException.Forbidden("Only the claimant, the approver it is waiting on or the super admin can edit this claim");
             if (approverEditable && input.Submit) throw ApiException.Validation("An approver edits a submitted claim in place; it stays submitted");
+            // What this save changes, field by field, read before anything is written.
+            var meal = await MealOf.From(conn, tx, me.CompanyId, claim.EmployeeId, input.CategoryId, input.MealKind, input.MealPeople, input.MealPax);
+            var changes = await Changes(conn, tx, claim, input, meal);
             await conn.ExecuteAsync("""
                 UPDATE claim SET title = @title, category_id = @categoryId, vendor = @vendor, spent_on = @spentOn, currency = coalesce(@currency, currency),
                                  amount = @amount, tax_amount = @tax, notes = @notes, updated_at = now()
@@ -219,10 +279,11 @@ public static class ClaimEndpoints
                 """, new { id, title = input.Title.Trim(), input.CategoryId, vendor = input.Vendor?.Trim(), input.SpentOn, currency = input.Currency?.ToUpperInvariant(), input.Amount, tax = input.TaxAmount ?? 0, notes = input.Notes?.Trim() }, tx);
             await conn.ExecuteAsync("DELETE FROM claim_line WHERE claim_id = @id", new { id }, tx);
             await SaveLines(conn, tx, id, input.Lines);
+            await SaveMeal(conn, tx, id, meal);
             await conn.ExecuteAsync("UPDATE receipt SET claim_id = NULL WHERE claim_id = @id AND NOT (id = ANY(@keep))", new { id, keep = input.ReceiptIds?.ToArray() ?? [] }, tx);
             await AttachReceipts(conn, tx, me, id, input.ReceiptIds);
-            await Event(conn, tx, id, me.UserId, "updated", null);
-            await Audit.Log(conn, tx, http, me, approverEditable ? "claim.edit_as_approver" : "claim.update", "claim", id, approverEditable ? $"Edited submitted claim #{claim.ClaimNo} \"{input.Title.Trim()}\" ({claim.EmployeeName}) to {input.Amount:0.##}" : $"Updated claim \"{input.Title.Trim()}\" to {input.Amount:0.##}", new { input.Amount, input.SpentOn, input.CategoryId });
+            await Event(conn, tx, id, me.UserId, "updated", changes.Count == 0 ? "Saved with nothing changed." : $"Changed: {string.Join(", ", changes.Select(c => c.Label.ToLowerInvariant()))}.", new { changes }, http);
+            await Audit.Log(conn, tx, http, me, approverEditable ? "claim.edit_as_approver" : "claim.update", "claim", id, approverEditable ? $"Edited submitted claim #{claim.ClaimNo} \"{input.Title.Trim()}\" ({claim.EmployeeName}) to {input.Amount:0.##}" : $"Updated claim \"{input.Title.Trim()}\" to {input.Amount:0.##}", new { changes });
             if (input.Submit) await Submit(conn, tx, me, id, http);
             await tx.CommitAsync();
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
@@ -248,7 +309,7 @@ public static class ClaimEndpoints
             var n = await conn.ExecuteAsync("UPDATE claim SET status = 'draft', submitted_at = NULL, updated_at = now() WHERE id = @id AND employee_id = @userId AND status = 'submitted' AND kind = 'expense'", new { id, userId = me.UserId });
             if (n == 0) throw ApiException.Conflict("not_withdrawable", "Only your own submitted claims can be withdrawn");
             await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id });
-            await Event(conn, null, id, me.UserId, "withdrawn", null);
+            await Event(conn, null, id, me.UserId, "withdrawn", null, http: http);
             await Audit.Log(conn, null, http, me, "claim.withdraw", "claim", id, "Withdrew a submitted claim back to draft");
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
         }).RequireAuthorization(Policies.User);
@@ -261,6 +322,37 @@ public static class ClaimEndpoints
             if (n == 0) throw ApiException.Conflict("not_deletable", "Only your own draft or rejected claims can be deleted");
             await Audit.Log(conn, null, http, me, "claim.delete", "claim", id, "Deleted a draft or rejected claim");
             return Results.NoContent();
+        }).RequireAuthorization(Policies.User);
+
+        // A comment on the claim: from whoever filed it, or anyone who may look at it. About the expense, or one of its
+        // receipts; and it may answer an earlier comment. Comments are not edited or removed afterwards.
+        g.MapPost("/{id:guid}/comments", async (Guid id, CommentInput input, HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            var body = input.Body?.Trim();
+            if (string.IsNullOrEmpty(body)) throw ApiException.Validation("Write the comment first");
+            if (body.Length > 2000) throw ApiException.Validation("Keep a comment under 2000 characters");
+            await using var conn = await db.Open();
+            var claim = await Load(conn, me, id);
+            if (input.ReceiptId is { } receiptId && !await conn.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM receipt WHERE id = @receiptId AND claim_id = @id)", new { receiptId, id }))
+                throw ApiException.Validation("That receipt is not on this claim");
+            // A reply to a reply joins the comment that started the thread.
+            Guid? parent = null;
+            if (input.ParentId is { } parentId)
+                parent = await conn.ExecuteScalarAsync<Guid?>("SELECT coalesce(parent_id, id) FROM claim_comment WHERE id = @parentId AND claim_id = @id", new { parentId, id })
+                    ?? throw ApiException.Validation("That comment is not on this claim");
+
+            await using var tx = await conn.BeginTransactionAsync();
+            var commentId = await conn.ExecuteScalarAsync<Guid>(
+                "INSERT INTO claim_comment(claim_id, author_id, body, receipt_id, parent_id) VALUES (@id, @userId, @body, @receipt, @parent) RETURNING id",
+                new { id, userId = me.UserId, body, receipt = input.ReceiptId, parent }, tx);
+            var preview = body.Length > 140 ? body[..140] + "…" : body;
+            await Event(conn, tx, id, me.UserId, parent is null ? "commented" : "replied", preview, new { comment_id = commentId, receipt_id = input.ReceiptId, reply_to = parent }, http);
+            await Audit.Log(conn, tx, http, me, "claim.comment", "claim", id,
+                $"{(parent is null ? "Commented" : "Replied")} on claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName}{(input.ReceiptId is null ? "" : ", about a receipt")}: {preview}",
+                new { comment_id = commentId, receipt_id = input.ReceiptId, reply_to = parent, body });
+            await tx.CommitAsync();
+            return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
         }).RequireAuthorization(Policies.User);
 
         // One day's daily allowance, taken off: it stays on the sheet as rejected, so it is not paid and the clock does not add it again.
@@ -281,7 +373,7 @@ public static class ClaimEndpoints
                                  offsite_status = CASE WHEN offsite_status = 'requested' THEN NULL ELSE offsite_status END
                 WHERE id = @id
                 """, new { id, userId = me.UserId, note }, tx);
-            await Event(conn, tx, id, me.UserId, "unapproved", note);
+            await Event(conn, tx, id, me.UserId, "unapproved", note, http: http);
             await Audit.Log(conn, tx, http, me, "allowance.unapprove", "claim", id, $"Un-approved {claim.EmployeeName}'s daily allowance for {claim.SpentOn:d MMM yyyy} ({claim.Amount:0.##})", new { note, day = claim.SpentOn });
             await tx.CommitAsync();
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
@@ -297,7 +389,7 @@ public static class ClaimEndpoints
             if (!MayRuleOnAllowance(me, claim)) throw ApiException.Forbidden("Only an administrator can approve a day's allowance again");
             if (claim.Status != "rejected" || claim.AmountHome is null) throw ApiException.Conflict("not_unapproved", "This day's allowance is not un-approved");
             await conn.ExecuteAsync("UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = NULL, updated_at = now() WHERE id = @id", new { id, userId = me.UserId }, tx);
-            await Event(conn, tx, id, me.UserId, "approved", "Daily allowance approved again.");
+            await Event(conn, tx, id, me.UserId, "approved", "Daily allowance approved again.", http: http);
             await Audit.Log(conn, tx, http, me, "allowance.reapprove", "claim", id, $"Approved {claim.EmployeeName}'s daily allowance for {claim.SpentOn:d MMM yyyy} again ({claim.Amount:0.##})", new { day = claim.SpentOn });
             await tx.CommitAsync();
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
@@ -334,7 +426,8 @@ public static class ClaimEndpoints
     {
         if (receiptIds is null || receiptIds.Count == 0) return;
         var n = await conn.ExecuteAsync(
-            "UPDATE receipt SET claim_id = @claimId WHERE id = ANY(@ids) AND company_id = @companyId AND uploaded_by = @userId AND (claim_id IS NULL OR claim_id = @claimId)",
+            // One's own loose receipts can be attached; receipts already on this claim stay, whoever is saving (an approver editing it, say).
+            "UPDATE receipt SET claim_id = @claimId WHERE id = ANY(@ids) AND company_id = @companyId AND ((uploaded_by = @userId AND claim_id IS NULL) OR claim_id = @claimId)",
             new { claimId, ids = receiptIds.ToArray(), companyId = me.CompanyId, userId = me.UserId }, tx);
         if (n != receiptIds.Distinct().Count()) throw ApiException.Validation("One or more receipts are missing or belong to another claim");
     }
@@ -353,7 +446,7 @@ public static class ClaimEndpoints
         if (await Approvals.IsAutomatic(conn, claim.EmployeeId, tx))
         {
             await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id }, tx);
-            await Event(conn, tx, id, me.UserId, "submitted", flags.Count == 0 ? null : $"{flags.Count} policy flag(s).");
+            await Event(conn, tx, id, me.UserId, "submitted", flags.Count == 0 ? null : $"{flags.Count} policy flag(s).", http: http);
             await Approvals.ApproveAutomatically(conn, tx, claimId: id);
             await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}; approved automatically", new { flags = flags.Count, levels = 0, automatic = true });
             return;
@@ -367,14 +460,60 @@ public static class ClaimEndpoints
             "SELECT a.full_name FROM claim_approval s JOIN app_user a ON a.id = s.approver_id WHERE s.claim_id = @id AND s.level = 1", new { id }, tx);
         var notes = new[] { first is null ? null : levels == 1 ? $"Goes to {first}." : $"Goes to {first} first; {levels} approvals in all.", flags.Count == 0 ? null : $"{flags.Count} policy flag(s)." };
         var said = string.Join(" ", notes.Where(n => n is not null));
-        await Event(conn, tx, id, me.UserId, "submitted", said.Length == 0 ? null : said);
+        await Event(conn, tx, id, me.UserId, "submitted", said.Length == 0 ? null : said, http: http);
         await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}", new { flags = flags.Count, levels });
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
-    public static Task Event(NpgsqlConnection conn, NpgsqlTransaction? tx, Guid claimId, Guid actorId, string action, string? note)
-        => conn.ExecuteAsync("INSERT INTO claim_event(claim_id, actor_id, action, note) VALUES (@claimId, @actorId, @action, @note)", new { claimId, actorId, action, note }, tx);
+    /// <summary>One line of a claim's history. details says what exactly changed; http, when given, records where the action came from.</summary>
+    public static Task Event(NpgsqlConnection conn, NpgsqlTransaction? tx, Guid claimId, Guid actorId, string action, string? note, object? details = null, HttpContext? http = null)
+        => conn.ExecuteAsync("INSERT INTO claim_event(claim_id, actor_id, action, note, details, ip) VALUES (@claimId, @actorId, @action, @note, @details::jsonb, @ip)",
+            new { claimId, actorId, action, note, details = JsonSerializer.Serialize(details ?? new { }, JsonOpts), ip = Audit.ClientIp(http) }, tx);
+
+    private static Task SaveMeal(NpgsqlConnection conn, NpgsqlTransaction tx, Guid claimId, MealOf meal)
+        => conn.ExecuteAsync("UPDATE claim SET meal_kind = @kind, meal_people = @people::jsonb, meal_pax = @pax WHERE id = @claimId", new { claimId, kind = meal.Kind, people = meal.PeopleJson, pax = meal.Pax }, tx);
+
+    /// <summary>What saving this input would change on the claim, in words: each field with its value before and after.</summary>
+    private static async Task<List<Change>> Changes(NpgsqlConnection conn, NpgsqlTransaction tx, ClaimRow before, ClaimInput input, MealOf meal)
+    {
+        var list = new List<Change>();
+        static string? Blank(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+        void Add(string field, string label, string? from, string? to)
+        {
+            if (Blank(from) != Blank(to)) list.Add(new(field, label, Blank(from), Blank(to)));
+        }
+        static string Money(decimal amount) => amount.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+        static string Day(DateOnly d) => d.ToString("d MMM yyyy", System.Globalization.CultureInfo.InvariantCulture);
+        static string Count(int n, string word) => n == 1 ? $"1 {word}" : $"{n} {word}s";
+
+        Add("title", "Title", before.Title, input.Title);
+        Add("category", "Category", before.CategoryName, input.CategoryId is null ? null : await conn.ExecuteScalarAsync<string?>("SELECT name FROM category WHERE id = @id", new { id = input.CategoryId }, tx));
+        Add("vendor", "Vendor", before.Vendor, input.Vendor);
+        Add("spent_on", "Date", Day(before.SpentOn), Day(input.SpentOn));
+        Add("amount", "Amount", Money(before.Amount), Money(input.Amount));
+        Add("tax_amount", "Tax", Money(before.TaxAmount), Money(input.TaxAmount ?? 0));
+        if (input.Currency is { } currency) Add("currency", "Currency", before.Currency, currency.ToUpperInvariant());
+        Add("notes", "Notes", before.Notes, input.Notes);
+        Add("meal", "Meal", before.Meal.Words, meal.Words);
+
+        var linesBefore = (await conn.QueryAsync<LineRow>("SELECT id, description, quantity, unit_price, amount FROM claim_line WHERE claim_id = @id ORDER BY sort_order", new { id = before.Id }, tx)).ToList();
+        var linesAfter = input.Lines ?? [];
+        static string Key(string description, decimal quantity, decimal? unit, decimal amount) => FormattableString.Invariant($"{description.Trim()}|{quantity:0.###}|{unit:0.##}|{amount:0.##}");
+        if (!linesBefore.Select(l => Key(l.Description, l.Quantity, l.UnitPrice, l.Amount)).SequenceEqual(linesAfter.Select(l => Key(l.Description, l.Quantity ?? 1, l.UnitPrice, l.Amount))))
+            list.Add(new("lines", "Line items", $"{Count(linesBefore.Count, "item")}, {Money(linesBefore.Sum(l => l.Amount))}", $"{Count(linesAfter.Count, "item")}, {Money(linesAfter.Sum(l => l.Amount))}"));
+
+        var receiptsBefore = (await conn.QueryAsync<Guid>("SELECT id FROM receipt WHERE claim_id = @id", new { id = before.Id }, tx)).ToHashSet();
+        var receiptsAfter = (input.ReceiptIds ?? []).ToHashSet();
+        if (!receiptsBefore.SetEquals(receiptsAfter))
+        {
+            var added = receiptsAfter.Except(receiptsBefore).Count();
+            var removed = receiptsBefore.Except(receiptsAfter).Count();
+            var how = string.Join(", ", new[] { added > 0 ? $"{added} added" : null, removed > 0 ? $"{removed} removed" : null }.Where(x => x is not null));
+            list.Add(new("receipts", "Receipts", Count(receiptsBefore.Count, "receipt"), $"{Count(receiptsAfter.Count, "receipt")} ({how})"));
+        }
+        return list;
+    }
 
     /// <summary>Loads a claim the caller may see: their own, one they are an approver of (at any level), or any (admins).</summary>
     public static async Task<ClaimRow> Load(NpgsqlConnection conn, Current me, Guid id, NpgsqlTransaction? tx = null, bool forUpdate = false)
@@ -397,10 +536,23 @@ public static class ClaimEndpoints
         var lines = await conn.QueryAsync<LineRow>("SELECT id, description, quantity, unit_price, amount FROM claim_line WHERE claim_id = @id ORDER BY sort_order", new { id = claim.Id });
         var receipts = await conn.QueryAsync<ReceiptEndpoints.ReceiptRow>(ReceiptEndpoints.ReceiptSql + " WHERE claim_id = @id ORDER BY created_at", new { id = claim.Id });
         var approvals = await Approvals.Steps(conn, claim.Id);
-        var events = await conn.QueryAsync<EventRow>("SELECT ev.id, ev.action, ev.note, a.full_name AS actor_name, ev.created_at FROM claim_event ev LEFT JOIN app_user a ON a.id = ev.actor_id WHERE ev.claim_id = @id ORDER BY ev.created_at, (ev.action <> 'created')", new { id = claim.Id });
+        var events = await conn.QueryAsync<EventRow>("SELECT ev.id, ev.action, ev.note, a.full_name AS actor_name, ev.created_at, ev.details::text AS details, ev.ip FROM claim_event ev LEFT JOIN app_user a ON a.id = ev.actor_id WHERE ev.claim_id = @id ORDER BY ev.created_at, (ev.action <> 'created')", new { id = claim.Id });
+        var comments = (await conn.QueryAsync<CommentRow>("""
+            SELECT m.id, m.author_id, a.full_name AS author_name, a.role::text AS author_role, (m.author_id = @employeeId) AS by_claimant,
+                   EXISTS(SELECT 1 FROM claim_approval s WHERE s.claim_id = m.claim_id AND s.approver_id = m.author_id) AS by_approver,
+                   m.body, m.receipt_id, m.parent_id, m.created_at
+            FROM claim_comment m JOIN app_user a ON a.id = m.author_id
+            WHERE m.claim_id = @id ORDER BY m.created_at, m.id
+            """, new { id = claim.Id, employeeId = claim.EmployeeId })).ToList();
+        // Opening the claim is reading its comments: what arrived since the last look is marked new this once.
+        var seen = await conn.ExecuteScalarAsync<DateTime?>("SELECT seen_at FROM claim_comment_seen WHERE claim_id = @id AND user_id = @userId", new { id = claim.Id, userId = me.UserId });
+        await conn.ExecuteAsync("""
+            INSERT INTO claim_comment_seen(claim_id, user_id) VALUES (@id, @userId)
+            ON CONFLICT (claim_id, user_id) DO UPDATE SET seen_at = now()
+            """, new { id = claim.Id, userId = me.UserId });
         return new
         {
-            claim = Shape(claim),
+            claim = Shape(claim, new Talk(comments.Count, 0)),
             lines,
             receipts = receipts.Select(ReceiptEndpoints.Shape),
             // Each level in order: whose it is and what they decided. On a rejected claim the levels after the rejection were never reached.
@@ -409,7 +561,20 @@ public static class ClaimEndpoints
                 level = s.Level, approver_id = s.ApproverId, approver_name = s.ApproverName, status = s.Status,
                 decided_by_name = s.DecidedBy is { } by && by != s.ApproverId ? s.DecidedByName : null, decided_at = s.DecidedAt, note = s.Note,
             }),
-            events,
+            comments = comments.Select(m => new
+            {
+                id = m.Id, author_id = m.AuthorId, author_name = m.AuthorName,
+                // Who is speaking, as it matters here: whoever filed the claim, one of its approvers, or an administrator looking in.
+                author_tag = m.ByClaimant ? "submitter" : m.ByApprover ? "approver" : m.AuthorRole is Roles.Admin or Roles.SuperAdmin ? "admin" : "viewer",
+                mine = m.AuthorId == me.UserId, body = m.Body, receipt_id = m.ReceiptId, parent_id = m.ParentId, created_at = m.CreatedAt,
+                is_new = m.AuthorId != me.UserId && (seen is null || m.CreatedAt > seen),
+            }),
+            // The claim's whole history. Where an action came from is for administrators only.
+            events = events.Select(e => new
+            {
+                id = e.Id, action = e.Action, note = e.Note, actor_name = e.ActorName, created_at = e.CreatedAt,
+                details = JsonDocument.Parse(e.Details).RootElement.Clone(), ip = me.IsReviewer ? e.Ip : null,
+            }),
             permissions = new
             {
                 can_edit = ownEditable || (decides && !claim.IsAllowance),
@@ -417,6 +582,7 @@ public static class ClaimEndpoints
                 can_withdraw = own && claim.Status == "submitted" && !claim.IsAllowance,
                 can_delete = ownEditable,
                 can_decide = decides,
+                can_comment = true,
                 can_unapprove = rules && claim.Status == "approved",
                 can_reapprove = rules && claim.Status == "rejected" && claim.AmountHome is not null,
             },

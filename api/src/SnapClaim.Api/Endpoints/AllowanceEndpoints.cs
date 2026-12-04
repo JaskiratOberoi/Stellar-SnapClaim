@@ -108,7 +108,7 @@ public static class AllowanceEndpoints
             if (await Approvals.IsAutomatic(conn, me.UserId, tx))
             {
                 await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id }, tx);
-                await ClaimEndpoints.Event(conn, tx, id, me.UserId, "offsite_asked", note);
+                await ClaimEndpoints.Event(conn, tx, id, me.UserId, "offsite_asked", note, http: http);
                 await Approvals.ApproveAutomatically(conn, tx, claimId: id);
                 await Audit.Log(conn, tx, http, me, "allowance.offsite_ask", "claim", id, $"Marked {req.Day:d MMM yyyy} as an offsite day ({rate:0.##}): {note}; approved automatically", new { day = req.Day, rate, note, levels = 0, automatic = true });
                 await tx.CommitAsync();
@@ -121,7 +121,7 @@ public static class AllowanceEndpoints
                 throw ApiException.Conflict("no_approver", "Nobody is set to approve for you yet. Approvers are named under People; ask an administrator if you cannot change yours.");
             var first = levels == 0 ? null : await conn.ExecuteScalarAsync<string?>(
                 "SELECT a.full_name FROM claim_approval s JOIN app_user a ON a.id = s.approver_id WHERE s.claim_id = @id AND s.level = 1", new { id }, tx);
-            await ClaimEndpoints.Event(conn, tx, id, me.UserId, "offsite_asked", first is null ? note : $"{note}. Goes to {first}{(levels > 1 ? $" first; {levels} approvals in all" : "")}.");
+            await ClaimEndpoints.Event(conn, tx, id, me.UserId, "offsite_asked", first is null ? note : $"{note}. Goes to {first}{(levels > 1 ? $" first; {levels} approvals in all" : "")}.", http: http);
             await Audit.Log(conn, tx, http, me, "allowance.offsite_ask", "claim", id, $"Asked for {req.Day:d MMM yyyy} to be paid as an offsite day ({rate:0.##}): {note}", new { day = req.Day, rate, note, levels });
             await tx.CommitAsync();
             return Results.Ok(await Allowances.View(conn, me.CompanyId, me.UserId, req.Day.ToString("yyyy-MM"), canRule: false, own: true));
@@ -142,7 +142,7 @@ public static class AllowanceEndpoints
             else
             {
                 await conn.ExecuteAsync("UPDATE claim SET offsite_status = NULL, offsite_amount = NULL, offsite_note = NULL, offsite_reply = NULL, updated_at = now() WHERE id = @id", new { id = entry.Id }, tx);
-                await ClaimEndpoints.Event(conn, tx, entry.Id, me.UserId, "offsite_withdrawn", null);
+                await ClaimEndpoints.Event(conn, tx, entry.Id, me.UserId, "offsite_withdrawn", null, http: http);
             }
             await Audit.Log(conn, tx, http, me, "allowance.offsite_cancel", "claim", entry.Id, $"Took back the ask to have {req.Day:d MMM yyyy} paid as an offsite day", new { day = req.Day });
             await tx.CommitAsync();
@@ -195,7 +195,7 @@ public static class AllowanceEndpoints
                         WHERE id = @id
                         """, new { id = entry.Id, rate, note, userId = me.UserId }, tx);
                 }
-                await ClaimEndpoints.Event(conn, tx, claimId!.Value, me.UserId, "offsite_set", note);
+                await ClaimEndpoints.Event(conn, tx, claimId!.Value, me.UserId, "offsite_set", note, http: http);
                 await Audit.Log(conn, tx, http, me, "allowance.set_offsite", "claim", claimId, $"Set {person.name}'s {req.Day:d MMM yyyy} to an offsite day ({rate:0.##})", new { day = req.Day, rate, note });
             }
             else
@@ -213,7 +213,7 @@ public static class AllowanceEndpoints
                     await conn.ExecuteAsync("""
                         UPDATE claim SET place = 'home', amount = amount_home, offsite_status = NULL, offsite_amount = NULL, offsite_reply = NULL, updated_at = now() WHERE id = @id
                         """, new { id = entry.Id }, tx);
-                    await ClaimEndpoints.Event(conn, tx, entry.Id, me.UserId, "home_set", note);
+                    await ClaimEndpoints.Event(conn, tx, entry.Id, me.UserId, "home_set", note, http: http);
                 }
                 await Audit.Log(conn, tx, http, me, "allowance.set_home", "user", id, $"Set {person.name}'s {req.Day:d MMM yyyy} back to the home amount", new { day = req.Day, note });
             }

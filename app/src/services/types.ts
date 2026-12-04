@@ -10,6 +10,8 @@ export type ClaimPermissions = {
   /** A day's daily allowance only: an administrator may take it off the payable total, or put it back. */
   can_unapprove?: boolean;
   can_reapprove?: boolean;
+  /** Anyone who can see the claim can comment on it, unless it is a day's allowance. */
+  can_comment?: boolean;
 };
 
 export type AuditEntry = {
@@ -22,6 +24,8 @@ export type AuditEntry = {
   summary: string;
   details: Record<string, unknown>;
   ip: string | null;
+  /** The browser or phone the action came from, as it named itself. */
+  user_agent?: string | null;
   created_at: string;
 };
 export type ClaimStatus = 'draft' | 'submitted' | 'approved' | 'rejected' | 'cleared';
@@ -139,9 +143,39 @@ export type Claim = {
   waiting_level: number | null;
   waiting_on_id: string | null;
   waiting_on_name: string | null;
+  /** How many comments the claim has, and how many of them the reader has not seen yet. */
+  comments?: number;
+  unread_comments?: number;
+  /** A meal only: who it was shared with. Null when it was just the claimant. */
+  meal?: Meal | null;
   created_at: string;
   updated_at: string;
 };
+
+/** A team meal names the colleagues who were there; a client meal gives the number of guests, their names, or both. */
+export type MealPerson = { id: string | null; name: string };
+export type Meal = { kind: 'team' | 'client'; people: MealPerson[]; pax: number | null; words: string };
+
+/** A colleague to pick for a team meal. */
+export type Colleague = { id: string; full_name: string; department?: string | null };
+
+/** One comment on a claim. A reply carries the id of the comment it answers; receipt_id says which receipt it is about, if any. */
+export type ClaimComment = {
+  id: string;
+  author_id: string;
+  author_name: string;
+  author_tag: 'submitter' | 'approver' | 'admin' | 'viewer';
+  mine: boolean;
+  body: string;
+  receipt_id: string | null;
+  parent_id: string | null;
+  created_at: string;
+  /** Written by someone else since the reader last opened the claim. */
+  is_new: boolean;
+};
+
+/** One field an edit changed, in words: "Vendor", from "Saravana Bhavan" to "Saravana Bhavan, CP". */
+export type FieldChange = { field: string; label: string; from: string | null; to: string | null };
 
 /** One level of a claim's approval. decided_by_name is set only when someone else (the super admin) decided it for the approver. */
 export type ApprovalStep = {
@@ -155,9 +189,18 @@ export type ApprovalStep = {
 };
 
 export type ClaimLine = { id?: string; description: string; quantity: number | null; unit_price: number | null; amount: number };
-export type ClaimEvent = { id: string; action: string; note: string | null; actor_name: string | null; created_at: string };
+export type ClaimEvent = {
+    id: string;
+    action: string;
+    note: string | null;
+    actor_name: string | null;
+    created_at: string;
+    details?: { changes?: FieldChange[] } | null;
+    /** Where it was done from; sent only to administrators. */
+    ip?: string | null;
+};
 
-export type ClaimDetail = { claim: Claim; lines: ClaimLine[]; receipts: Receipt[]; approvals: ApprovalStep[]; events: ClaimEvent[]; permissions: ClaimPermissions };
+export type ClaimDetail = { claim: Claim; lines: ClaimLine[]; receipts: Receipt[]; approvals: ApprovalStep[]; events: ClaimEvent[]; comments?: ClaimComment[]; permissions: ClaimPermissions };
 
 export type ClaimInput = {
   title: string;
@@ -171,6 +214,9 @@ export type ClaimInput = {
   lines: { description: string; quantity: number | null; unit_price: number | null; amount: number }[];
   receipt_ids: string[];
   submit: boolean;
+  meal_kind?: 'team' | 'client' | null;
+  meal_people?: { id?: string | null; name?: string | null }[];
+  meal_pax?: number | null;
 };
 
 export type MonthSummary = {

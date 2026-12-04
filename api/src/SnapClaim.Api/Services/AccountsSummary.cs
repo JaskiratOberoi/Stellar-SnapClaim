@@ -32,6 +32,11 @@ public sealed class AccountsSummary(SnapClaimOptions options)
         /// <summary>'allowance' for a day's daily allowance: it needs no receipt and gets no page of its own in the PDF.</summary>
         public string Kind { get; set; } = "expense";
         public bool IsAllowance => Kind == Allowances.Kind;
+        /// <summary>Who a meal was with, in words: "Team meal with Ravi Kumar" or "Client meal, 3 guests". Null for a meal of one's own.</summary>
+        public string? MealKind { get; set; }
+        public string? MealPeople { get; set; }
+        public int? MealPax { get; set; }
+        public string? Meal => MealOf.Read(MealKind, MealPeople, MealPax).Words;
         /// <summary>An allowance day: paid at the home amount or the offsite one, and whether an ask for offsite is still with an approver.</summary>
         public string Place { get; set; } = "home";
         public string? OffsiteStatus { get; set; }
@@ -120,7 +125,7 @@ public sealed class AccountsSummary(SnapClaimOptions options)
                    -- A day paid as offsite says so, and where the person went stands where a vendor would.
                    CASE WHEN c.kind = 'allowance' AND c.place = 'offsite' THEN 'Daily allowance, offsite' ELSE c.title END AS title,
                    CASE WHEN c.kind = 'allowance' AND c.place = 'offsite' THEN c.offsite_note ELSE c.vendor END AS vendor,
-                   c.place, c.offsite_status,
+                   c.place, c.offsite_status, c.meal_kind, c.meal_people::text AS meal_people, c.meal_pax,
                    coalesce(k.name, 'Uncategorised') AS category,
                    c.status::text AS status, c.amount, c.tax_amount, c.notes, c.decided_at,
                    coalesce((SELECT string_agg(u.full_name, ', ' ORDER BY s.level) FROM claim_approval s JOIN app_user u ON u.id = coalesce(s.decided_by, s.approver_id)
@@ -234,7 +239,7 @@ public sealed class AccountsSummary(SnapClaimOptions options)
             """);
         foreach (var l in s.Lines)
         {
-            var under = string.Join(" · ", new[] { l.Vendor, string.IsNullOrWhiteSpace(l.ApprovedBy) ? null : $"Approved by {l.ApprovedBy}" }.Where(x => !string.IsNullOrWhiteSpace(x)));
+            var under = string.Join(" · ", new[] { l.Vendor, l.Meal, string.IsNullOrWhiteSpace(l.ApprovedBy) ? null : $"Approved by {l.ApprovedBy}" }.Where(x => !string.IsNullOrWhiteSpace(x)));
             h.Append($"""
                       <tr>
                         <td style="{cell}white-space:nowrap;color:#6B675F;">{E(Day(l.SpentOn))}</td>

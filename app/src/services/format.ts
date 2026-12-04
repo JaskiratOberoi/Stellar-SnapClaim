@@ -96,6 +96,13 @@ export function approversPhrase(person: { approvers?: { full_name: string }[] | 
   return names.length ? names.join(', then ') : null;
 }
 
+const RECEIPT_EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'application/pdf': 'pdf' };
+
+/** What a downloaded copy of a receipt is called: "Receipt-claim-12.jpg", or after its own id when it is on no claim. */
+export function receiptFileName(receipt: { id: string; content_type: string }, base?: string): string {
+  return `${base ?? `Receipt-${receipt.id.slice(0, 8)}`}.${RECEIPT_EXT[receipt.content_type] ?? 'jpg'}`;
+}
+
 export function pluralise(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
 }
