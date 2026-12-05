@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "id": "2026-12-05-snap-in-browser",
+      "version": "1.12",
+      "date": "2026-12-05",
+      "title": "Snap the bill with your phone camera",
+      "items": [
+        "On a phone, New claim now has a Snap button: it opens the camera straight away, and the photo is attached and read.",
+        "Large camera photos are made smaller before they upload, so they no longer get refused for size.",
+        "On a computer there is no camera button; the screen says how to get SnapClaim on your phone to snap bills there. Photo and File / PDF work as before."
+      ]
+    },
+    {
       "id": "2026-12-04-comments-zoom-audit",
       "version": "1.11",
       "date": "2026-12-04",

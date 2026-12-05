@@ -22,7 +22,7 @@ import { Sheet } from '@/motion/sheet';
 import { Tap } from '@/motion/tap';
 import { ApiError, api, describeError, receiptImageUrl } from '@/services/api';
 import { formatMoney, parseIsoDate, todayIso, toIso } from '@/services/format';
-import { pickFile, pickFromLibrary, snapWithCamera, uploadReceipt } from '@/services/receipts';
+import { canSnap, pickFile, pickFromLibrary, snapWithCamera, uploadReceipt } from '@/services/receipts';
 import type { ClaimDetail, ClaimInput, Colleague, Extraction, PolicyFlag, Receipt } from '@/services/types';
 
 type Line = { key: number; description: string; quantity: string; amount: string };
@@ -47,6 +47,9 @@ export default function NewClaimScreen() {
   const [canSubmit, setCanSubmit] = useState(!editing);
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [uploading, setUploading] = useState(false);
+  // The camera is for phones; on a computer the form says where to find it.
+  const [snaps] = useState(canSnap);
+  const site = Platform.OS === 'web' && typeof window !== 'undefined' ? window.location.host : '';
   const [extraction, setExtraction] = useState<Extraction | null>(null);
   const [title, setTitle] = useState('');
   const [categoryId, setCategoryId] = useState<string | null>(null);
@@ -314,12 +317,18 @@ export default function NewClaimScreen() {
               ) : null}
             </View>
             <View style={styles.pickers}>
-              {Platform.OS !== 'web' ? (
-                <Button title="Snap" icon={{ ios: 'camera.fill', android: 'photo_camera', web: 'photo_camera' }} compact disabled={uploading} onPress={() => addReceipt(snapWithCamera)} />
-              ) : null}
-              <Button title="Photo" variant={Platform.OS === 'web' ? 'primary' : 'secondary'} icon={{ ios: 'photo.on.rectangle', android: 'photo_library', web: 'photo_library' }} compact disabled={uploading} onPress={() => addReceipt(pickFromLibrary)} />
+              {snaps ? <Button title="Snap" icon={{ ios: 'camera.fill', android: 'photo_camera', web: 'photo_camera' }} compact disabled={uploading} onPress={() => addReceipt(snapWithCamera)} /> : null}
+              <Button title="Photo" variant={snaps ? 'secondary' : 'primary'} icon={{ ios: 'photo.on.rectangle', android: 'photo_library', web: 'photo_library' }} compact disabled={uploading} onPress={() => addReceipt(pickFromLibrary)} />
               <Button title="File / PDF" variant="secondary" icon={{ ios: 'paperclip', android: 'attach_file', web: 'attach_file' }} compact disabled={uploading} onPress={() => addReceipt(pickFile)} />
             </View>
+            {snaps ? null : (
+              <View style={styles.phoneNote}>
+                <SymbolView name={{ ios: 'iphone', android: 'smartphone', web: 'smartphone' }} size={18} tintColor={theme.textSecondary} />
+                <ThemedText type="small" themeColor="textSecondary" style={styles.phoneNoteText}>
+                  To snap a bill with the camera, use SnapClaim on your phone: open {site || 'this site'} in the browser on your phone, sign in, and add it to your home screen. The Snap button is on this screen there. On a computer, attach a photo or file of the bill.
+                </ThemedText>
+              </View>
+            )}
             <Presence visible={extraction !== null} y={8}>
               <Card style={[styles.extractionNote, { backgroundColor: theme.accentSoft, borderColor: theme.accentSoft }]}>
                 <ThemedText type="smallSemi" style={{ color: theme.accentStrong }}>
@@ -478,6 +487,8 @@ const styles = StyleSheet.create({
   removeOuter: { position: 'absolute', top: 6, right: 6 },
   remove: { width: 26, height: 26, borderRadius: 13, alignItems: 'center', justifyContent: 'center', shadowOpacity: 0.2, shadowRadius: 6, shadowOffset: { width: 0, height: 2 } },
   pickers: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.two, paddingHorizontal: Spacing.three, paddingTop: Spacing.two },
+  phoneNote: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two, paddingHorizontal: Spacing.three, paddingTop: Spacing.two + Spacing.half },
+  phoneNoteText: { flex: 1, lineHeight: 20 },
   extractionNote: { marginTop: Spacing.three },
   form: { paddingHorizontal: Spacing.three, gap: Spacing.three, paddingTop: Spacing.two },
   chipsWrap: { gap: Spacing.one },

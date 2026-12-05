@@ -8,9 +8,19 @@ import type { Receipt } from './types';
 
 export type Picked = { base64: string; contentType: string };
 
-/** Photograph a receipt (phones only; the browser falls back to the file chooser). */
+/**
+ * Whether this device snaps receipts with a camera: the phone app always, and
+ * the website when it is open on a phone or tablet, where the browser can open
+ * the camera app. A computer does not; it is pointed to the phone instead.
+ */
+export function canSnap(): boolean {
+  if (Platform.OS !== 'web') return true;
+  return typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true;
+}
+
+/** Photograph a receipt: the camera screen in the app, the phone's camera app in a phone browser. */
 export async function snapWithCamera(): Promise<Picked | null> {
-  if (Platform.OS === 'web') return pickFile();
+  if (Platform.OS === 'web') return snapInPhoneBrowser();
   const perm = await ImagePicker.requestCameraPermissionsAsync();
   if (!perm.granted) throw new Error('Camera permission is needed to snap a receipt');
   const result = await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.6, base64: true, exif: false });
@@ -43,6 +53,51 @@ function fromImageResult(result: ImagePicker.ImagePickerResult): Picked | null {
   const fromDataUrl = /^data:([^;]+);base64,/.exec(asset.uri)?.[1];
   const contentType = asset.mimeType ?? fromDataUrl ?? 'image/jpeg';
   return { base64: asset.base64.replace(/^data:[^,]+,/, ''), contentType };
+}
+
+/** Web only. Asks the browser for a new photo; on a phone that opens the camera app, back camera first. Call it straight from a press. */
+function snapInPhoneBrowser(): Promise<Picked | null> {
+  return new Promise((resolve, reject) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.setAttribute('capture', 'environment');
+    input.style.display = 'none';
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      input.remove();
+      if (!file) resolve(null);
+      else photoToPicked(file).then(resolve, reject);
+    });
+    // Backing out of the camera without taking a photo.
+    input.addEventListener('cancel', () => {
+      input.remove();
+      resolve(null);
+    });
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
+/**
+ * Web only. A camera photo as an upload: the right way up, and no larger than
+ * the print needs, so a 12-megapixel photo does not run into the upload limit.
+ */
+async function photoToPicked(photo: Blob, longest = 2600): Promise<Picked> {
+  try {
+    const bitmap = await createImageBitmap(photo, { imageOrientation: 'from-image' });
+    const scale = Math.min(1, longest / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext('2d')?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    const jpeg = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.86));
+    if (jpeg) return { base64: await blobToBase64(jpeg), contentType: 'image/jpeg' };
+  } catch {
+    // A format the browser cannot draw: send the photo as it came.
+  }
+  return { base64: await blobToBase64(photo), contentType: photo.type || 'image/jpeg' };
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
