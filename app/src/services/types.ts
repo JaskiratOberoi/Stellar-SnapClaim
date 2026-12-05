@@ -7,6 +7,10 @@ export type ClaimPermissions = {
   can_withdraw: boolean;
   can_delete: boolean;
   can_decide: boolean;
+  /** A claim above its limit: the super admin may allow it as an exception, with a reason. */
+  can_allow_exception?: boolean;
+  /** The reader's approval would be the last one a claim above its limit needs, so approving it is allowing it: it needs the reason. */
+  approve_needs_reason?: boolean;
   /** A day's daily allowance only: an administrator may take it off the payable total, or put it back. */
   can_unapprove?: boolean;
   can_reapprove?: boolean;
@@ -44,6 +48,9 @@ export type User = {
   approvers?: { id: string; full_name: string }[];
   /** Their claims need no approval: each is approved the moment it is submitted. Only a super admin sets this. */
   auto_approve?: boolean;
+  /** The grade the person is placed in, if any; a grade may carry spending limits of its own. */
+  grade_id?: string | null;
+  grade_name?: string | null;
   /** The daily allowance, if the person has one: the amount for a day at HQ or in the home region, the amount for a day offsite, whether Sundays are paid, and the first day it applies to (YYYY-MM-DD). */
   daily_allowance?: number | null;
   daily_allowance_offsite?: number | null;
@@ -67,11 +74,25 @@ export type Session = {
 
 export type Category = { id: string; code: string; name: string; icon: string; sort_order: number; is_active: boolean };
 
+/** A level people are placed in (Executive, Manager), which may carry spending limits of its own. people counts the active people in it. */
+export type Grade = { id: string; name: string; sort_order: number; people: number };
+
+/**
+ * One rule of the spending policy. With neither a grade nor a person it is for
+ * everyone; a grade's or a person's rule carries only the two limits. The limit
+ * that applies to a claim is the most particular one set: the person's, then
+ * their grade's, then the company's; and within each, the category's before
+ * the general one.
+ */
 export type PolicyRule = {
   id?: string;
   category_id: string | null;
   category_code?: string | null;
   category_name?: string | null;
+  grade_id?: string | null;
+  grade_name?: string | null;
+  user_id?: string | null;
+  user_name?: string | null;
   max_per_claim: number | null;
   max_per_month: number | null;
   receipt_required_above: number;
@@ -131,6 +152,15 @@ export type Claim = {
   notes: string | null;
   status: ClaimStatus;
   policy_flags: PolicyFlag[];
+  /**
+   * Above a spending limit: after its approvers it waits for the super admin,
+   * who allows it as an exception or rejects it. Sent to the claim's approvers
+   * and the administrators; the person who filed it gets false, and none of
+   * the limit flags.
+   */
+  over_limit?: boolean;
+  /** The super admin allowed it above its limit: why, who, and when. Never sent to the person who filed it. */
+  exception?: { note: string; by_name: string | null; at: string } | null;
   submitted_at: string | null;
   decided_by_name: string | null;
   decided_at: string | null;
@@ -151,6 +181,9 @@ export type Claim = {
   created_at: string;
   updated_at: string;
 };
+
+/** The super admin's list of claims above their limits, in one state; the counts are of all three. ready: waiting, and done with their approvers. */
+export type OverLimitPage = { items: Claim[]; waiting: number; ready: number; allowed: number; rejected: number; total_amount: number };
 
 /** A team meal names the colleagues who were there; a client meal gives the number of guests, their names, or both. */
 export type MealPerson = { id: string | null; name: string };

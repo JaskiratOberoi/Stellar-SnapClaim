@@ -33,6 +33,9 @@ public static class AuthEndpoints
         /// <summary>The daily allowance, if this person has one: the amount per day, whether Sundays are paid, and the first day it applies to.</summary>
         /// <summary>Their claims are approved the moment they are submitted, with no approver.</summary>
         public bool AutoApprove { get; set; }
+        /// <summary>The grade this person is placed in, which may carry spending limits of its own.</summary>
+        public Guid? GradeId { get; set; }
+        public string? GradeName { get; set; }
         public decimal? DailyAllowance { get; set; }
         public decimal? DailyAllowanceOffsite { get; set; }
         public bool DaSundays { get; set; }
@@ -50,13 +53,14 @@ public static class AuthEndpoints
     public const string UserSql = """
         SELECT u.id, u.company_id, u.email::text AS email, u.full_name, u.employee_code, u.department, u.role::text AS role,
                u.manager_id, m.full_name AS manager_name, u.is_active, u.session_version, u.password_hash,
-               u.daily_allowance, u.daily_allowance_offsite, u.da_sundays, u.da_from, u.auto_approve,
+               u.daily_allowance, u.daily_allowance_offsite, u.da_sundays, u.da_from, u.auto_approve, u.grade_id, gr.name AS grade_name,
                (SELECT coalesce(json_agg(json_build_object('id', s.approver_id, 'full_name', a.full_name) ORDER BY s.level), '[]'::json)::text
                   FROM approver_step s JOIN app_user a ON a.id = s.approver_id WHERE s.employee_id = u.id) AS approvers,
                c.name AS company_name, c.currency, c.timezone
         FROM app_user u
         JOIN company c ON c.id = u.company_id
         LEFT JOIN app_user m ON m.id = u.manager_id
+        LEFT JOIN grade gr ON gr.id = u.grade_id
         """;
 
     /// <summary>The People list for administrators: each person with their open "please reset my password" request, if any.</summary>
@@ -272,6 +276,7 @@ public static class AuthEndpoints
         role = u.Role, manager_id = u.ManagerId, manager_name = u.ManagerName, is_active = u.IsActive,
         approvers = JsonDocument.Parse(u.Approvers).RootElement.Clone(),
         auto_approve = u.AutoApprove,
+        grade_id = u.GradeId, grade_name = u.GradeName,
         // Two amounts: a day at HQ or in the home region, and a day offsite.
         daily_allowance = u.DailyAllowance is > 0 ? u.DailyAllowance : null, daily_allowance_offsite = u.DailyAllowanceOffsite is > 0 ? u.DailyAllowanceOffsite : null,
         da_sundays = u.DaSundays, da_from = u.DailyAllowance is > 0 || u.DailyAllowanceOffsite is > 0 ? u.DaFrom : null,

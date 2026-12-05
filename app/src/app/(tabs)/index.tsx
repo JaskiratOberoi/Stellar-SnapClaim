@@ -26,7 +26,7 @@ import { Reveal } from '@/motion/reveal';
 import { Tap } from '@/motion/tap';
 import { api } from '@/services/api';
 import { approversPhrase, currentPeriod, formatMoney, pluralise, toIso } from '@/services/format';
-import type { Claim, ClaimStatus } from '@/services/types';
+import type { Claim, ClaimStatus, OverLimitPage } from '@/services/types';
 
 type Filter = 'all' | ClaimStatus;
 type Page = { items: Claim[]; total: number };
@@ -42,6 +42,15 @@ export default function TodayScreen() {
     useCallback(() => {
       reload();
     }, [reload]),
+  );
+  // The super admin's alert: claims filed above a spending limit, which wait for them to be allowed or rejected.
+  const watches = can('policy');
+  const above = useRequest(() => (watches ? api<OverLimitPage>('/api/v1/approvals/over-limit?state=waiting') : Promise.resolve(null)), [watches]);
+  const reloadAbove = above.reload;
+  useFocusEffect(
+    useCallback(() => {
+      reloadAbove();
+    }, [reloadAbove]),
   );
 
   const currency = company?.currency ?? 'INR';
@@ -119,7 +128,7 @@ export default function TodayScreen() {
               tone="green"
               icon={{ ios: 'indianrupeesign.circle.fill', android: 'payments', web: 'payments' }}
               label="This month"
-              trailing={cap !== null ? `${money(Math.max(0, cap - total))} to go` : 'No monthly cap'}
+              trailing={cap !== null ? `${money(Math.max(0, cap - total))} to go` : watches ? 'No monthly cap' : undefined}
               value={total}
               format={money}
               unit={cap !== null ? `/ ${money(cap)}` : undefined}
@@ -169,6 +178,28 @@ export default function TodayScreen() {
             </View>
           </StatCard>
         </Reveal>
+
+        {above.data && above.data.waiting > 0 ? (
+          <Reveal y={10} delay={160} style={styles.group}>
+            <GroupCard
+              tone="pink"
+              icon={{ ios: 'exclamationmark.triangle.fill', android: 'warning', web: 'warning' }}
+              kicker={pluralise(above.data.waiting, 'claim')}
+              title="Above the limit"
+              subtitle={
+                above.data.ready === above.data.waiting
+                  ? `${formatMoney(above.data.total_amount, currency)} in total, waiting for you to allow or reject`
+                  : above.data.ready === 0
+                    ? `${formatMoney(above.data.total_amount, currency)} in total, still with ${above.data.waiting === 1 ? 'its' : 'their'} approvers`
+                    : `${above.data.ready} waiting for you, ${above.data.waiting - above.data.ready} still with ${above.data.waiting - above.data.ready === 1 ? 'its' : 'their'} approvers`
+              }
+              footer={<Button title={above.data.waiting > 4 ? `See all ${above.data.waiting}` : 'Open the list'} tone="pink" compact onPress={() => router.push('/admin/over-limit')} />}>
+              {above.data.items.slice(0, 4).map((c, i, shown) => (
+                <ClaimRow key={c.id} claim={c} index={i} showEmployee showStatus={false} last={i === shown.length - 1} />
+              ))}
+            </GroupCard>
+          </Reveal>
+        ) : null}
 
         <InstallCard />
 

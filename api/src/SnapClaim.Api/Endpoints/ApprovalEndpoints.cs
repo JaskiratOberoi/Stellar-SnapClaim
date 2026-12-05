@@ -42,6 +42,40 @@ public static class ApprovalEndpoints
             });
         });
 
+        // The super admin's register of claims above their limits: those waiting to be allowed or rejected (ready
+        // counts the ones their approvers are done with), those allowed as exceptions, and those rejected.
+        g.MapGet("/over-limit", async (HttpContext http, Db db, string? state) =>
+        {
+            var me = Current.From(http.User);
+            me.RequireSuperAdmin();
+            const string waiting = "(c.over_limit AND c.status = 'submitted' AND c.exception_at IS NULL)";
+            const string allowed = "(c.exception_at IS NOT NULL AND c.status IN ('submitted', 'approved', 'cleared'))";
+            const string rejected = "(c.over_limit AND c.status = 'rejected')";
+            var (filter, order) = (state ?? "waiting") switch
+            {
+                "waiting" => (waiting, "c.submitted_at"),
+                "allowed" => (allowed, "c.exception_at DESC"),
+                "rejected" => (rejected, "c.decided_at DESC NULLS LAST"),
+                _ => throw ApiException.Validation("state must be waiting, allowed or rejected"),
+            };
+            await using var conn = await db.Open();
+            var args = new { companyId = me.CompanyId, userId = me.UserId };
+            var rows = (await conn.QueryAsync<ClaimEndpoints.ClaimRow>(ClaimEndpoints.ClaimSql + $" WHERE c.company_id = @companyId AND c.employee_id <> @userId AND {filter} ORDER BY {order} LIMIT 300", args)).ToList();
+            var counts = await conn.QuerySingleAsync<(int waiting, int ready, int allowed, int rejected)>($"""
+                SELECT count(*) FILTER (WHERE {waiting})::int AS waiting,
+                       count(*) FILTER (WHERE {waiting} AND NOT EXISTS (SELECT 1 FROM claim_approval s WHERE s.claim_id = c.id AND s.status = 'pending'))::int AS ready,
+                       count(*) FILTER (WHERE {allowed})::int AS allowed,
+                       count(*) FILTER (WHERE {rejected})::int AS rejected
+                FROM claim c WHERE c.company_id = @companyId AND c.employee_id <> @userId
+                """, args);
+            return Results.Ok(new
+            {
+                items = await ClaimEndpoints.ShapeAll(conn, me, rows),
+                counts.waiting, counts.ready, counts.allowed, counts.rejected,
+                total_amount = rows.Sum(c => c.Amount),
+            });
+        });
+
         g.MapPost("/decide", async (DecideRequest req, HttpContext http, Db db) =>
         {
             var me = Current.From(http.User);
@@ -97,6 +131,19 @@ public static class ApprovalEndpoints
                     continue;
                 }
 
+                // Above its limit and not yet allowed: its approvers approve it as usual, but it is not approved for
+                // good without the super admin, who has to say why it is allowed.
+                var last = !asked && claim.Held && Approvals.IsLast(await Approvals.Steps(conn, id, tx), me.UserId);
+                if (last && me.IsSuperAdmin && note is null) { skipped.Add(new { id, reason = "needs_exception" }); continue; }
+                var allowing = last && me.IsSuperAdmin;
+                if (allowing)
+                {
+                    // What they wrote is the reason for the exception; it is kept there, not where the person who filed the claim reads it.
+                    await ClaimEndpoints.AllowException(conn, tx, me, claim, note!, http);
+                    args = new { id, at, userId = me.UserId, note = (string?)null };
+                }
+                var shown = allowing ? null : note;
+
                 Approvals.Step? next = null;
                 if (at is not null)
                 {
@@ -110,12 +157,20 @@ public static class ApprovalEndpoints
                     next = (await Approvals.Steps(conn, id, tx)).FirstOrDefault(s => s.Status == "pending");
                 }
 
-                if (next is null)
+                if (next is null && last && !allowing)
+                {
+                    // Every approver has approved it. With no level left it waits for the super admin, as a claim with no approvers does.
+                    await conn.ExecuteAsync("UPDATE claim SET updated_at = now() WHERE id = @id", args, tx);
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, "level_approved", Said(place, "Goes to the super admin next.", note), http: http);
+                    await Audit.Log(conn, tx, http, me, "approval.approve_level", "claim", id, $"Approved {what}{(place.Length == 0 ? "" : $" ({place})")}; it is above its limit and waits for the super admin", new { note, level = at, levels = claim.ApprovalLevels, next = "super admin", over_limit = true });
+                    forwarded.Add(new { id, to = "the super admin", level = (int?)null });
+                }
+                else if (next is null)
                 {
                     // For a day asked to be paid as offsite, approving it for good is what gives it the offsite amount.
                     await conn.ExecuteAsync($"UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = @note, updated_at = now(), {Allowances.GrantSql} WHERE id = @id", args, tx);
-                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, asked ? "offsite_approved" : "approved", Said(place, null, note), http: http);
-                    await Audit.Log(conn, tx, http, me, "approval.approve", "claim", id, $"Approved {what}{(place.Length == 0 ? "" : $" ({place})")}", new { note, level = at, levels = claim.ApprovalLevels, offsite = asked });
+                    await ClaimEndpoints.Event(conn, tx, id, me.UserId, asked ? "offsite_approved" : "approved", Said(place, null, shown), http: http);
+                    await Audit.Log(conn, tx, http, me, "approval.approve", "claim", id, $"Approved {what}{(place.Length == 0 ? "" : $" ({place})")}{(allowing ? " as an exception" : "")}", new { note, level = at, levels = claim.ApprovalLevels, offsite = asked, exception = allowing });
                 }
                 else
                 {

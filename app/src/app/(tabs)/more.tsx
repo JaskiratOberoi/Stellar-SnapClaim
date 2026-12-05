@@ -94,12 +94,13 @@ export default function SettingsScreen() {
         {can('users') || can('policy') || can('audit') ? (
           <SettingsSection title="Administration" description="People, the spending policy, and the record of everything anyone did.">
             {can('users') ? <LinkCard icon={{ ios: 'person.2.fill', android: 'group', web: 'group' }} title="People & approvers" subtitle={waiting ? `${waiting} ${waiting === 1 ? 'person' : 'people'} asked for a new password` : can('users.admins') ? 'Onboard and offboard, set roles and who approves, in order' : 'Onboard employees and approvers, set who approves, in order'} onPress={() => router.push('/admin/users')} /> : null}
-            {can('policy') ? <LinkCard icon={{ ios: 'shield.lefthalf.filled', android: 'policy', web: 'policy' }} title="Spending policy" subtitle="Caps, receipt thresholds, submission window" onPress={() => router.push('/admin/policy')} /> : null}
+            {can('policy') ? <LinkCard icon={{ ios: 'shield.lefthalf.filled', android: 'policy', web: 'policy' }} title="Spending policy" subtitle="Limits for everyone, by grade and by person; receipts; submission window" onPress={() => router.push('/admin/policy')} /> : null}
+            {can('policy') ? <LinkCard icon={{ ios: 'exclamationmark.triangle.fill', android: 'warning', web: 'warning' }} title="Claims above the limit" subtitle="Waiting for you, allowed as exceptions, and rejected" onPress={() => router.push('/admin/over-limit')} /> : null}
             {can('audit') ? <LinkCard icon={{ ios: 'list.bullet.rectangle', android: 'history', web: 'history' }} title="Audit trail" subtitle="Every sign-in, claim, decision and change, newest first" onPress={() => router.push('/admin/audit')} /> : null}
           </SettingsSection>
         ) : null}
 
-        <SettingsSection title="Spending policy" description="What the policy check holds every claim to. A category rule overrides the company rule field by field.">
+        <SettingsSection title="Spending policy" description={can('policy') ? 'The rules for everyone. A category rule overrides the company rule field by field; grades and people may have limits of their own.' : 'What every claim has to meet when you file it: when a receipt is needed, and how soon to submit.'}>
           <View>
             {companyRule ? <Fact label="Company-wide" value={describeRule(companyRule.max_per_claim, companyRule.max_per_month, companyRule.receipt_required_above, companyRule.max_days_to_submit)} /> : null}
             {policy

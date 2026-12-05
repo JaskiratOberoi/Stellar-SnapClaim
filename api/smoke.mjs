@@ -49,6 +49,7 @@ const director = await login('director@snapclaim.local', 'Director123!');
 const anita = await login('anita@snapclaim.local', 'Employee123!');
 const superAdmin = await login('admin@snapclaim.local', 'ChangeMe123!');
 const superToken = superAdmin.access_token;
+const admin = (method, path, body) => call(method, `/api/v1/admin${path}`, { token: superToken, body });
 const raviProfile = { email: ravi.user.email, full_name: ravi.user.full_name, role: 'employee', employee_code: ravi.user.employee_code, department: ravi.user.department };
 const twoLevels = [manager.user.id, director.user.id];
 const setApprovers = (ids) => call('PUT', `/api/v1/admin/users/${ravi.user.id}`, { token: superToken, body: { ...raviProfile, approver_ids: ids } });
@@ -66,6 +67,12 @@ const cats = await call('GET', '/api/v1/categories', { token: ravi.access_token 
 assert.ok(cats.data.items.length >= 5, 'categories seeded');
 const meals = cats.data.items.find((c) => c.code === 'meals');
 log(`${cats.data.items.length} categories; meals = ${meals.id}`);
+
+// This test is run many times in one month, which would carry Ravi over the monthly meal limit. A limit of his own,
+// set for the person, comes before the company's; the per-claim limit, which his own rule leaves unset, stays the company's.
+const roomy = await admin('PUT', `/policy?userId=${ravi.user.id}`, [{ category_id: meals.id, max_per_month: 100000000 }]);
+assert.equal(roomy.status, 200, JSON.stringify(roomy.data));
+assert.ok(roomy.data.rules.some((r) => r.user_id === ravi.user.id && r.user_name === ravi.user.full_name && r.max_per_claim === null), 'a limit for one person is kept beside the rules for everyone');
 
 const caps = await call('GET', '/api/v1/receipts/capabilities', { token: ravi.access_token });
 log(`Receipt extraction ${caps.data.extraction_enabled ? 'enabled (' + caps.data.model + ')' : 'disabled (no SNAPCLAIM_OCR_URL)'}`);
@@ -96,8 +103,16 @@ const check = await call('POST', '/api/v1/policy/check', {
   body: { category_id: meals.id, amount: 1800, spent_on: spentOn, has_receipt: true, vendor: 'Saravana Bhavan' },
 });
 assert.equal(check.status, 200);
-assert.ok(check.data.flags.some((f) => f.code === 'over_claim_cap'), 'meal over 1500 should be flagged');
-log(`Policy check flags: ${check.data.flags.map((f) => f.code).join(', ')}`);
+// A claim above a limit is not something the person filing it is told; the super admin, filing their own, is.
+const isLimit = (f) => f.code === 'over_claim_cap' || f.code === 'over_month_cap';
+assert.ok(!check.data.flags.some(isLimit), 'the person filing is not told the meal is over 1500');
+const checkAsSuper = await call('POST', '/api/v1/policy/check', { token: superToken, body: { category_id: meals.id, amount: 1800, spent_on: spentOn, has_receipt: true, vendor: 'Saravana Bhavan' } });
+assert.ok(checkAsSuper.data.flags.some((f) => f.code === 'over_claim_cap'), 'meal over 1500 should be flagged');
+const rulesFor = async (token) => (await call('GET', '/api/v1/policy', { token })).data.items;
+assert.ok((await rulesFor(ravi.access_token)).every((r) => r.max_per_claim === null && r.max_per_month === null), 'the limits themselves are not sent to the people who file');
+assert.ok((await rulesFor(ravi.access_token)).some((r) => r.receipt_required_above > 0), 'what they have to follow when filing still is');
+assert.ok((await rulesFor(superToken)).some((r) => r.max_per_claim === 1500), 'the super admin reads the limits');
+log(`Policy check: the person filing sees ${check.data.flags.length} flag(s), the super admin sees ${checkAsSuper.data.flags.map((f) => f.code).join(', ')}`);
 
 const blocked = await call('POST', '/api/v1/claims/', {
   token: ravi.access_token,
@@ -134,6 +149,15 @@ log('Another employee is refused the claim');
 
 const queue = await call('GET', '/api/v1/approvals/', { token: manager.access_token });
 assert.ok(queue.data.items.some((c) => c.id === claim.id), 'claim is in the manager queue');
+// Above the meal limit: its approver sees that, with the limit; the person who filed it sees a claim like any other.
+assert.ok(!claim.policy_flags.some(isLimit) && claim.over_limit === false && claim.exception === null, 'the person who filed it is not told it is above the limit');
+const flaggedForApprover = queue.data.items.find((c) => c.id === claim.id);
+assert.equal(flaggedForApprover.over_limit, true, 'its approver is');
+assert.match(flaggedForApprover.policy_flags.find((f) => f.code === 'over_claim_cap').message, /limit of 1,500 \(Meals, company-wide\)/);
+const register = async (state) => (await call('GET', `/api/v1/approvals/over-limit?state=${state}`, { token: superToken })).data;
+const waitingNow = await register('waiting');
+assert.ok(waitingNow.items.some((c) => c.id === claim.id), 'the super admin has it on the list of claims above their limits');
+assert.equal((await call('GET', '/api/v1/approvals/over-limit', { token: director.access_token })).status, 403, 'that list is the super admin\'s');
 log(`Manager queue: ${queue.data.total} pending, ${queue.data.flagged} flagged, total ${queue.data.total_amount}`);
 
 const image = await call('GET', `/api/v1/receipts/${receipt.id}/image`, { token: manager.access_token });
@@ -238,12 +262,32 @@ log(`Manager approved level 1; the claim is still pending, now with ${between.cl
 
 const final = await call('POST', '/api/v1/approvals/decide', { token: director.access_token, body: { claim_ids: [claim.id], decision: 'approve', note: null } });
 assert.deepEqual(final.data.decided, [claim.id]);
-assert.deepEqual(final.data.forwarded, []);
+// Above its limit: both approvers have approved it, and it is still not approved. It waits for the super admin.
+assert.deepEqual(final.data.forwarded.map((f) => [f.id, f.to]), [[claim.id, 'the super admin']]);
+const onHold = (await call('GET', `/api/v1/claims/${claim.id}`, { token: ravi.access_token })).data;
+assert.equal(onHold.claim.status, 'submitted', 'a claim above its limit is not approved by its approvers alone');
+assert.equal(onHold.claim.waiting_on_id, null);
+assert.deepEqual(onHold.approvals.map((a) => a.status), ['approved', 'approved']);
+assert.ok((await register('waiting')).ready >= 1, 'the list counts it as ready for the super admin');
+const asSuper = (await call('GET', `/api/v1/claims/${claim.id}`, { token: superToken })).data;
+assert.deepEqual([asSuper.permissions.can_allow_exception, asSuper.permissions.approve_needs_reason], [true, true]);
+const bare = await call('POST', '/api/v1/approvals/decide', { token: superToken, body: { claim_ids: [claim.id], decision: 'approve', note: null } });
+assert.equal(bare.data.skipped[0]?.reason, 'needs_exception', 'the super admin cannot approve it without saying why');
+assert.equal((await call('POST', `/api/v1/claims/${claim.id}/exception`, { token: director.access_token, body: { note: 'Fine by me' } })).status, 403, 'only the super admin allows an exception');
+assert.equal((await call('POST', `/api/v1/claims/${claim.id}/exception`, { token: superToken, body: { note: ' ' } })).status, 400, 'and only with a reason');
+const allowed = await call('POST', `/api/v1/claims/${claim.id}/exception`, { token: superToken, body: { note: 'Client visit, agreed beforehand' } });
+assert.equal(allowed.status, 200, JSON.stringify(allowed.data));
+assert.equal(allowed.data.claim.status, 'approved', 'allowing it once its approvers are done approves it');
+assert.deepEqual([allowed.data.claim.exception.note, allowed.data.claim.exception.by_name], ['Client visit, agreed beforehand', superAdmin.user.full_name]);
+assert.ok(allowed.data.events.some((e) => e.action === 'exception_allowed'));
 const done = (await call('GET', `/api/v1/claims/${claim.id}`, { token: ravi.access_token })).data;
-assert.equal(done.claim.status, 'approved', 'the last level approves the claim');
-assert.equal(done.claim.decided_by_name, director.user.full_name);
-assert.deepEqual(done.approvals.map((a) => a.status), ['approved', 'approved']);
-log('Director approved level 2: the claim is approved');
+assert.equal(done.claim.status, 'approved');
+assert.equal(done.claim.decided_by_name, superAdmin.user.full_name);
+assert.ok(done.claim.exception === null && done.claim.over_limit === false && done.claim.decision_note === null && !done.claim.policy_flags.some(isLimit), 'the person who filed it sees an approved claim and nothing about the limit');
+assert.ok(!done.events.some((e) => /exception/.test(e.action)) && !JSON.stringify(done).includes('agreed beforehand'), 'nor the exception or its reason, anywhere in what they are sent');
+assert.ok((await register('allowed')).items.some((c) => c.id === claim.id), 'it is on the list of exceptions allowed');
+assert.ok((await call('GET', `/api/v1/audit/?q=${claim.id}&limit=200`, { token: director.access_token })).data.items.some((e) => e.action === 'approval.exception'), 'and in the audit trail');
+log('Director approved level 2; above its limit, the claim waited for the super admin, who allowed it as an exception with a reason. The person who filed it was told none of that');
 
 // A second claim: the super admin stands in at level 1, level 2 rejects, and it starts again from level 1.
 const second = (await call('POST', '/api/v1/claims/', { token: ravi.access_token, body: { title: 'Tea for visitors', category_id: meals.id, amount: 150, spent_on: spentOn, submit: true } })).data;
@@ -391,6 +435,18 @@ const instant = await fileAs('Printouts');
 assert.deepEqual([instant.claim.status, instant.claim.approval_levels, instant.claim.waiting_on_id], ['approved', 0, null], 'a new claim is approved the moment it is submitted');
 assert.equal((await call('GET', '/api/v1/approvals/', { token: manager.access_token })).data.items.some((c) => c.id === instant.claim.id), false, 'and never reaches the approver\'s queue');
 assert.equal((await saveTrusted(director.access_token, {})).data.auto_approve, true, 'a save that says nothing about it leaves it on');
+// Needing no approval does not reach past a spending limit: a claim above theirs waits for the super admin like anybody's.
+assert.equal((await admin('PUT', `/policy?userId=${trustedUser.data.id}`, [{ category_id: meals.id, max_per_claim: 100 }])).status, 200);
+const tooMuch = await fileAs('Lunch for the couriers');
+assert.deepEqual([tooMuch.claim.status, tooMuch.claim.approval_levels, tooMuch.claim.waiting_on_id, tooMuch.claim.over_limit], ['submitted', 0, null, false], 'above their limit it is not approved automatically, and they are not told why');
+assert.equal((await saveTrusted(superToken, { auto_approve: true })).status, 200);
+assert.equal((await call('GET', `/api/v1/claims/${tooMuch.claim.id}`, { token: trustedLogin.access_token })).data.claim.status, 'submitted', 'nor does a later save of the person settle it');
+const letThrough = await call('POST', '/api/v1/approvals/decide', { token: superToken, body: { claim_ids: [tooMuch.claim.id], decision: 'approve', note: 'Agreed for the move' } });
+assert.deepEqual(letThrough.data.decided, [tooMuch.claim.id]);
+const through = (await call('GET', `/api/v1/claims/${tooMuch.claim.id}`, { token: superToken })).data;
+assert.deepEqual([through.claim.status, through.claim.exception.note, through.claim.decision_note], ['approved', 'Agreed for the move', null], 'the super admin\'s approval with a reason is the exception');
+assert.deepEqual(through.events.slice(-2).map((e) => e.action), ['exception_allowed', 'approved']);
+assert.equal((await admin('PUT', `/policy?userId=${trustedUser.data.id}`, [])).status, 200);
 const switchedOff = await saveTrusted(superToken, { auto_approve: false, is_active: false });
 assert.equal(switchedOff.data.auto_approve, false);
 log('Only a super admin can mark someone\'s claims as needing no approval; waiting claims are approved when it is switched on, new ones at once');
@@ -595,6 +651,12 @@ if (preview.data.mail_ready) {
   assert.ok(mail.Attachments.every((a) => a.Size > 2000), 'neither file is empty');
   const row = (await call('GET', `/api/v1/months/${period}`, { token: director.access_token })).data.by_employee.find((e) => e.employee_id === ravi.user.id);
   assert.ok(row.accounts_sent_at, 'the month shows it as sent');
+  // The alert that went out when the claim above its limit was filed: to the super admin, and saying the person is not told.
+  const alerts = await (await fetch(`${mailpit}/api/v1/search?query=${encodeURIComponent(`subject:"claim #${claim.claim_no} from"`)}`)).json();
+  assert.ok(alerts.messages.length >= 1, 'the super admin was mailed about the claim above its limit');
+  const alert = await (await fetch(`${mailpit}/api/v1/message/${alerts.messages[0].ID}`)).json();
+  assert.equal(alert.To[0].Address, superAdmin.user.email);
+  assert.ok(alert.Subject.startsWith('Above the limit') && alert.Text.includes('per-claim limit of 1,500') && alert.Text.includes('is not told'), alert.Text);
   log(`Sent ${ravi.user.full_name}'s ${preview.data.claim_count} approved claim(s) to ${sent.data.to} as a table, with ${mail.Attachments.map((a) => `${a.FileName} (${Math.round(a.Size / 1024)} KB)`).join(' and ')}: "${mail.Subject}"`);
 } else {
   assert.ok(['mail_off', 'accounts_email_missing'].includes(stale.data.error.code), 'without mail or an accounts address, sending says so');
@@ -621,5 +683,60 @@ log(`Audit trail: ${audit.data.total} entries, latest ${audit.data.items[0].acti
 const noAudit = await call('GET', '/api/v1/audit', { token: manager.access_token });
 assert.equal(noAudit.status, 403);
 log('Approver cannot read the audit trail');
+
+// Limits by grade and by person, on top of the company's. The one that applies is the most particular one set.
+const anitaProfile = { email: anita.user.email, full_name: anita.user.full_name, role: 'employee', employee_code: anita.user.employee_code, department: anita.user.department, approver_ids: [manager.user.id] };
+for (const g of (await admin('GET', '/grades')).data.items.filter((g) => g.name === 'Smoke grade')) await admin('DELETE', `/grades/${g.id}`);
+await admin('PUT', `/policy?userId=${anita.user.id}`, []);
+const { items: { length: forEveryone }, rules: { length: rulesBefore } } = (await admin('GET', '/policy')).data;
+const grade = await admin('POST', '/grades', { name: 'Smoke grade' });
+assert.equal(grade.status, 200, JSON.stringify(grade.data));
+assert.equal((await admin('POST', '/grades', { name: 'smoke GRADE' })).status, 409, 'a grade name is used once');
+assert.equal((await call('POST', '/api/v1/admin/grades', { token: director.access_token, body: { name: 'Mine' } })).status, 403, 'naming grades is the super admin\'s');
+assert.ok((await call('GET', '/api/v1/admin/grades', { token: director.access_token })).data.items.some((g) => g.id === grade.data.id), 'an admin reads them, to place people');
+const placed = await call('PUT', `/api/v1/admin/users/${anita.user.id}`, { token: director.access_token, body: { ...anitaProfile, grade_id: grade.data.id } });
+assert.equal(placed.data.grade_name, 'Smoke grade', JSON.stringify(placed.data));
+const gradeLimits = await admin('PUT', `/policy?gradeId=${grade.data.id}`, [{ category_id: meals.id, max_per_claim: 100 }, { category_id: null }]);
+assert.equal(gradeLimits.status, 200, JSON.stringify(gradeLimits.data));
+assert.equal(gradeLimits.data.items.length, forEveryone, 'saving a grade\'s limits leaves the rules for everyone alone');
+assert.deepEqual(gradeLimits.data.rules.filter((r) => r.grade_id === grade.data.id).map((r) => [r.category_id, r.max_per_claim]), [[meals.id, 100]], 'a row that sets no limit is not kept');
+assert.equal((await call('PUT', `/api/v1/admin/policy?gradeId=${grade.data.id}`, { token: director.access_token, body: [] })).status, 403);
+
+const snack = await call('POST', '/api/v1/claims/', { token: anita.access_token, body: { title: 'Snacks for the stall', category_id: meals.id, amount: 150, spent_on: spentOn, submit: true } });
+assert.equal(snack.status, 201, JSON.stringify(snack.data));
+const snackId = snack.data.claim.id;
+const seenByApprover = async () => (await call('GET', `/api/v1/claims/${snackId}`, { token: manager.access_token })).data;
+assert.equal(snack.data.claim.over_limit, false);
+assert.match((await seenByApprover()).claim.policy_flags.find((f) => f.code === 'over_claim_cap').message, /limit of 100 \(Meals, grade Smoke grade\)/, 'under the company limit, over the grade\'s');
+
+// A limit set for the person comes before their grade's.
+assert.equal((await admin('PUT', `/policy?userId=${anita.user.id}`, [{ category_id: meals.id, max_per_claim: 180 }])).status, 200);
+await call('POST', `/api/v1/claims/${snackId}/withdraw`, { token: anita.access_token });
+assert.equal((await call('POST', `/api/v1/claims/${snackId}/submit`, { token: anita.access_token })).status, 200);
+assert.equal((await seenByApprover()).claim.over_limit, false, '150 is within the 180 set for this person, whatever their grade says');
+
+// An approver's change is checked again: raised over the limit, the claim comes under the hold, and the person is still not told.
+const bumped = await call('PUT', `/api/v1/claims/${snackId}`, { token: manager.access_token, body: { title: 'Snacks for the stall', category_id: meals.id, amount: 190, spent_on: spentOn } });
+assert.equal(bumped.status, 200, JSON.stringify(bumped.data));
+assert.equal(bumped.data.claim.over_limit, true);
+assert.match(bumped.data.claim.policy_flags.find((f) => f.code === 'over_claim_cap').message, /limit of 180 \(Meals, set for this person\)/);
+
+// The super admin may allow it before its approvers are done; after that the last approver's approval is enough.
+const ahead = await call('POST', `/api/v1/claims/${snackId}/exception`, { token: superToken, body: { note: 'Stall day, agreed' } });
+assert.deepEqual([ahead.data.claim.status, ahead.data.claim.exception.note], ['submitted', 'Stall day, agreed']);
+const passed = await call('POST', '/api/v1/approvals/decide', { token: manager.access_token, body: { claim_ids: [snackId], decision: 'approve', note: null } });
+assert.deepEqual([passed.data.decided, passed.data.forwarded], [[snackId], []]);
+const hers = (await call('GET', `/api/v1/claims/${snackId}`, { token: anita.access_token })).data;
+assert.equal(hers.claim.status, 'approved');
+assert.ok(hers.claim.exception === null && hers.claim.policy_flags.length === 0 && !/exception_allowed|Stall day/.test(JSON.stringify(hers)), 'and the person who filed it is told nothing of the limit or the exception');
+
+// Put back: her own limits go, she leaves the grade, and the grade goes with its limits.
+assert.equal((await admin('PUT', `/policy?userId=${anita.user.id}`, [])).status, 200);
+const unplaced = await admin('PUT', `/users/${anita.user.id}`, { ...anitaProfile, grade_id: '00000000-0000-0000-0000-000000000000' });
+assert.equal(unplaced.data.grade_id, null);
+assert.equal((await admin('DELETE', `/grades/${grade.data.id}`)).status, 204);
+const policyAfter = (await admin('GET', '/policy')).data;
+assert.ok(policyAfter.items.length === forEveryone && policyAfter.rules.length === rulesBefore, 'the rules are as they were before');
+log('Limits by grade and by person: the grade\'s applied under the company\'s, the person\'s over the grade\'s; an approver\'s change was checked again; an exception allowed early let the claim through');
 
 console.log('\nSmoke test passed.');

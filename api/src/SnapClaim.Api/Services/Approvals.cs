@@ -111,6 +111,8 @@ public static class Approvals
             added++;
         }
         if (added > 0 || done.Count == 0) return false;
+        // Above its limit and not allowed as an exception: with nobody else in the order, it waits for the super admin.
+        if (await Held(conn, claimId, tx)) return false;
 
         var last = done[^1];
         // For a day asked to be paid as offsite, this is also what gives it the offsite amount.
@@ -157,6 +159,7 @@ public static class Approvals
             SELECT c.id, coalesce(c.offsite_status = 'requested', false) AS asked
             FROM claim c JOIN app_user u ON u.id = c.employee_id
             WHERE u.auto_approve AND (c.status = 'submitted' OR c.offsite_status = 'requested')
+              AND NOT (c.over_limit AND c.exception_at IS NULL)  -- above its limit: that one waits for the super admin
               AND (@employeeId::uuid IS NULL OR u.id = @employeeId) AND (@claimId::uuid IS NULL OR c.id = @claimId)
             ORDER BY c.claim_no FOR UPDATE OF c
             """, new { employeeId, claimId }, tx)).ToList();
@@ -176,6 +179,17 @@ public static class Approvals
                 """, new { id, asked }, tx);
         }
         return waiting.Count;
+    }
+
+    /// <summary>Above its limit and not yet allowed as an exception: whatever its approvers say, it is not approved until the super admin allows it.</summary>
+    public static Task<bool> Held(NpgsqlConnection conn, Guid claimId, NpgsqlTransaction? tx = null)
+        => conn.ExecuteScalarAsync<bool>("SELECT over_limit AND exception_at IS NULL FROM claim WHERE id = @claimId", new { claimId }, tx);
+
+    /// <summary>Would this person's approval now be the last the claim needs? The level after the waiting one, if it is theirs too, is covered by the same approval.</summary>
+    public static bool IsLast(IEnumerable<Step> steps, Guid userId)
+    {
+        var rest = steps.Where(s => s.Status == "pending").Skip(1).ToList();
+        return rest.Count == 0 || (rest.Count == 1 && rest[0].ApproverId == userId);
     }
 
     public static Task<bool> IsAutomatic(NpgsqlConnection conn, Guid employeeId, NpgsqlTransaction? tx = null)

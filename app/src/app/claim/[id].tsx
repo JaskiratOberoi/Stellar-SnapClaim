@@ -43,7 +43,11 @@ const EVENT_LABEL: Record<string, string> = {
   commented: 'Commented',
   replied: 'Replied to a comment',
   receipt_downloaded: 'Downloaded the receipt',
+  exception_allowed: 'Allowed as an exception',
+  exception_cleared: 'Exception no longer applies',
 };
+
+const LIMIT_CODES = ['over_claim_cap', 'over_month_cap'];
 
 export default function ClaimDetailScreen() {
   const theme = useTheme();
@@ -68,6 +72,9 @@ export default function ClaimDetailScreen() {
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState('');
   const [rejecting, setRejecting] = useState(false);
+  // The super admin writing why a claim above its limit is allowed.
+  const [excepting, setExcepting] = useState(false);
+  const [reason, setReason] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -113,9 +120,19 @@ export default function ClaimDetailScreen() {
   const at = claim.waiting_level;
   const after = approvals.find((a) => at !== null && a.level > at && a.status === 'pending');
   const standingIn = canDecide && claim.waiting_on_id !== null && claim.waiting_on_id !== user?.id;
+  // Above a limit. The server sends this only to the claim's approvers and the administrators, never to whoever filed it.
+  const limitFlags = claim.policy_flags.filter((f) => LIMIT_CODES.includes(f.code));
+  const otherFlags = claim.policy_flags.filter((f) => !LIMIT_CODES.includes(f.code));
+  // Not approved for good until the super admin allows it as an exception.
+  const held = !!claim.over_limit && !claim.exception && claim.status === 'submitted';
+  // Every approver has approved it and it is still waiting: it is with the super admin.
+  const pastApprovers = claim.status === 'submitted' && !allowance && levels > 0 && at === null;
+  const firstName = claim.employee.full_name.split(' ')[0];
   const turn = !canDecide
     ? null
-    : standingIn
+    : held && !p.can_allow_exception && !after && !standingIn
+      ? 'This is above the limit, so your approval does not approve it for good: after you it waits for the super admin.'
+      : standingIn
       ? `This is waiting on ${claim.waiting_on_name}${levels > 1 ? `, level ${at} of ${levels}` : ''}. If you decide it now, that counts as their decision.`
       : levels < 2
         ? null
@@ -240,11 +257,46 @@ export default function ClaimDetailScreen() {
             No approver is set for {mine ? 'you' : claim.employee.full_name}, so this waits for the super admin.
           </ThemedText>
         ) : null}
+        {pastApprovers ? (
+          <ThemedText type="small" themeColor="textSecondary" style={styles.hint}>
+            {mine && !claim.over_limit
+              ? `${levels > 1 ? 'Your approvers have' : 'Your approver has'} approved this. It is waiting for a final approval from the super admin.`
+              : `${levels > 1 ? 'Its approvers have' : 'Its approver has'} approved it. It is with the super admin now.`}
+          </ThemedText>
+        ) : null}
 
-        {claim.policy_flags.length > 0 ? (
+        {limitFlags.length > 0 ? (
+          <>
+            <SectionTitle>Above the limit</SectionTitle>
+            <FlagList flags={limitFlags} />
+            {claim.exception ? (
+              <View style={[styles.exception, { backgroundColor: theme.successSoft }]}>
+                <SymbolView name={{ ios: 'checkmark.seal.fill', android: 'verified', web: 'verified' }} size={18} tintColor={theme.success} />
+                <View style={styles.exceptionText}>
+                  <ThemedText type="smallSemi" style={{ color: theme.success }}>
+                    Allowed as an exception{claim.exception.by_name ? ` by ${claim.exception.by_name}` : ''} · {formatDateTime(claim.exception.at)}
+                  </ThemedText>
+                  <ThemedText type="small" style={{ color: theme.success }}>
+                    {claim.exception.note}
+                  </ThemedText>
+                </View>
+              </View>
+            ) : null}
+            {claim.over_limit && !mine ? (
+              <ThemedText type="small" themeColor="textSecondary" style={styles.hint}>
+                {held
+                  ? `${p.can_allow_exception ? 'It is not approved for good until you allow it as an exception, with a reason, or reject it.' : 'It is not approved for good until the super admin allows it as an exception, or rejects it.'} `
+                  : ''}
+                {firstName} is not told that it is above the limit{claim.exception ? ', or about the exception' : ''}.
+              </ThemedText>
+            ) : null}
+          </>
+        ) : null}
+
+        {otherFlags.length > 0 ? (
           <>
             <SectionTitle>Policy flags</SectionTitle>
-            <FlagList flags={claim.policy_flags} />
+            <FlagList flags={otherFlags} />
           </>
         ) : null}
 
@@ -374,10 +426,12 @@ export default function ClaimDetailScreen() {
 
         {actionError ? <ErrorNote message={actionError} /> : null}
 
-        {editable || (mine && claim.status === 'submitted') || canDecide || p.can_unapprove || p.can_reapprove ? <SectionTitle>Actions</SectionTitle> : null}
+        {editable || (mine && claim.status === 'submitted') || canDecide || p.can_allow_exception || p.can_unapprove || p.can_reapprove ? <SectionTitle>Actions</SectionTitle> : null}
         {p.can_unapprove ? (
           <View style={styles.decide}>
-            <Field label="Reason (optional)" value={note} onChangeText={setNote} placeholder="On leave, for example" />
+            <View style={styles.turn}>
+              <Field label="Reason (optional)" value={note} onChangeText={setNote} placeholder="On leave, for example" />
+            </View>
             <View style={styles.actions}>
               <Button title="Un-approve this day" variant="danger" loading={busy === 'unapprove'} disabled={busy !== null} onPress={() => run('unapprove', () => api(`/api/v1/claims/${claim.id}/unapprove`, { method: 'POST', body: { note: note.trim() || null } }))} />
             </View>
@@ -415,7 +469,16 @@ export default function ClaimDetailScreen() {
                 {turn}
               </ThemedText>
             ) : null}
-            {rejecting ? <Field label="Reason for rejection" value={note} onChangeText={setNote} placeholder="Tell the employee what to fix" autoFocus /> : null}
+            {rejecting ? (
+              <View style={styles.turn}>
+                <Field label="Reason for rejection" value={note} onChangeText={setNote} placeholder="Tell the employee what to fix" autoFocus />
+              </View>
+            ) : null}
+            {excepting && p.approve_needs_reason ? (
+              <View style={styles.turn}>
+                <Field label="Why is this allowed above the limit?" hint={`Kept with the exception and in the audit trail. ${firstName} does not see it.`} value={reason} onChangeText={setReason} placeholder="Client visit, agreed beforehand" autoFocus />
+              </View>
+            ) : null}
             <View style={styles.actions}>
               <Button
                 title={rejecting ? 'Confirm reject' : 'Reject'}
@@ -426,6 +489,18 @@ export default function ClaimDetailScreen() {
               />
               {rejecting ? (
                 <Button title="Cancel" variant="secondary" onPress={() => setRejecting(false)} />
+              ) : p.approve_needs_reason ? (
+                // Their approval is the last one this claim needs, and it is above its limit: approving it is allowing it.
+                <>
+                  <Button
+                    title={excepting ? 'Allow and approve' : 'Allow as an exception'}
+                    icon={{ ios: 'checkmark.seal', android: 'verified', web: 'verified' }}
+                    loading={busy === 'approve'}
+                    disabled={busy !== null || (excepting && !reason.trim())}
+                    onPress={() => (excepting ? run('approve', () => api('/api/v1/approvals/decide', { body: { claim_ids: [claim.id], decision: 'approve', note: reason.trim() } }).then(() => setExcepting(false))) : setExcepting(true))}
+                  />
+                  {excepting ? <Button title="Cancel" variant="secondary" onPress={() => setExcepting(false)} /> : null}
+                </>
               ) : (
                 <Button
                   title="Approve"
@@ -438,12 +513,36 @@ export default function ClaimDetailScreen() {
             </View>
           </View>
         ) : null}
+        {p.can_allow_exception && !p.approve_needs_reason ? (
+          // Still with its approvers: the super admin can allow the exception ahead of them, and their approval then approves it.
+          <View style={styles.decide}>
+            <ThemedText type="small" themeColor="textSecondary" style={styles.turn}>
+              You can allow this above the limit now. It still goes through {levels - (at ?? levels) > 0 ? 'its approvers' : 'its approver'}, and the last approval then approves it for good.
+            </ThemedText>
+            {excepting ? (
+              <View style={styles.turn}>
+                <Field label="Why is this allowed above the limit?" hint={`Kept with the exception and in the audit trail. ${firstName} does not see it.`} value={reason} onChangeText={setReason} placeholder="Client visit, agreed beforehand" autoFocus />
+              </View>
+            ) : null}
+            <View style={styles.actions}>
+              <Button
+                title={excepting ? 'Allow the exception' : 'Allow as an exception'}
+                variant={excepting ? 'primary' : 'secondary'}
+                icon={{ ios: 'checkmark.seal', android: 'verified', web: 'verified' }}
+                loading={busy === 'exception'}
+                disabled={busy !== null || (excepting && !reason.trim())}
+                onPress={() => (excepting ? run('exception', () => api(`/api/v1/claims/${claim.id}/exception`, { body: { note: reason.trim() } }).then(() => setExcepting(false))) : setExcepting(true))}
+              />
+              {excepting ? <Button title="Cancel" variant="secondary" onPress={() => setExcepting(false)} /> : null}
+            </View>
+          </View>
+        ) : null}
 
         <SectionTitle>History</SectionTitle>
         <View style={styles.timeline}>
           {events.map((e) => (
             <View key={e.id} style={styles.event}>
-              <View style={[styles.dot, { backgroundColor: e.action === 'rejected' || e.action === 'unapproved' ? theme.danger : e.action === 'approved' || e.action === 'level_approved' || e.action === 'cleared' ? theme.success : theme.textSecondary }]} />
+              <View style={[styles.dot, { backgroundColor: e.action === 'rejected' || e.action === 'unapproved' ? theme.danger : e.action === 'approved' || e.action === 'level_approved' || e.action === 'cleared' || e.action === 'exception_allowed' ? theme.success : theme.textSecondary }]} />
               <View style={styles.eventText}>
                 <ThemedText type="small">
                   {EVENT_LABEL[e.action] ?? e.action}
@@ -496,6 +595,8 @@ const styles = StyleSheet.create({
   metaLabel: { width: 120 },
   metaValue: { flex: 1 },
   hint: { paddingHorizontal: Spacing.three, paddingTop: Spacing.two },
+  exception: { flexDirection: 'row', alignItems: 'flex-start', gap: Spacing.two, marginHorizontal: Spacing.three, marginTop: Spacing.two, padding: Spacing.two + Spacing.half, borderRadius: Radius.small },
+  exceptionText: { flex: 1, gap: 2 },
   receipts: { gap: Spacing.two, paddingHorizontal: Spacing.three, paddingTop: Spacing.two },
   pdfBox: { height: 180, borderRadius: Radius.medium, alignItems: 'center', justifyContent: 'center', gap: Spacing.two, padding: Spacing.three },
   receiptBar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: Spacing.two },

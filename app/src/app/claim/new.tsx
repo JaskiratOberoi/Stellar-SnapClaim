@@ -448,7 +448,7 @@ export default function NewClaimScreen() {
             ) : (
               <Presence visible={parsedAmount > 0} y={4}>
                 <ThemedText type="small" style={[styles.hint, { color: theme.success, fontWeight: 600 }]}>
-                  Within policy.
+                  Ready to submit.
                 </ThemedText>
               </Presence>
             )}

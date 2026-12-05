@@ -19,6 +19,8 @@ public static class ClaimEndpoints
 
     public sealed record UnapproveRequest(string? Note);
 
+    public sealed record ExceptionRequest(string? Note);
+
     public sealed class ClaimRow
     {
         public Guid Id { get; set; }
@@ -62,6 +64,17 @@ public static class ClaimEndpoints
         public string? Notes { get; set; }
         public string Status { get; set; } = "";
         public string PolicyFlags { get; set; } = "[]";
+        /// <summary>
+        /// Above a spending limit. Its approvers and the administrators see that;
+        /// the person who filed it does not. After its approvers it waits for the
+        /// super admin, who allows it as an exception, with a reason, or rejects it.
+        /// </summary>
+        public bool OverLimit { get; set; }
+        public string? ExceptionNote { get; set; }
+        public string? ExceptionByName { get; set; }
+        public DateTime? ExceptionAt { get; set; }
+        /// <summary>Not to be approved until the super admin allows it as an exception.</summary>
+        public bool Held => OverLimit && ExceptionAt is null;
         public DateTime? SubmittedAt { get; set; }
         public Guid? DecidedBy { get; set; }
         public string? DecidedByName { get; set; }
@@ -139,13 +152,14 @@ public static class ClaimEndpoints
     public static async Task<List<object>> ShapeAll(NpgsqlConnection conn, Current me, IReadOnlyList<ClaimRow> rows)
     {
         var talk = await CommentCounts(conn, me.UserId, rows.Select(r => r.Id));
-        return rows.Select(r => Shape(r, talk.TryGetValue(r.Id, out var t) ? t : default)).ToList();
+        return rows.Select(r => Shape(r, talk.TryGetValue(r.Id, out var t) ? t : default, Veiled(me, r))).ToList();
     }
 
     public const string ClaimSql = """
         SELECT c.id, c.claim_no, c.kind, c.meal_kind, c.meal_people::text AS meal_people, c.meal_pax, c.place, c.amount_home, c.offsite_status, c.offsite_amount, c.offsite_note, c.offsite_reply, c.employee_id, e.full_name AS employee_name, e.employee_code, e.department, e.role::text AS employee_role,
                c.title, c.category_id, k.code AS category_code, k.name AS category_name, c.vendor, c.spent_on, c.period,
                c.currency, c.amount, c.tax_amount, c.notes, c.status::text AS status, c.policy_flags::text AS policy_flags,
+               c.over_limit, c.exception_note, x.full_name AS exception_by_name, c.exception_at,
                c.submitted_at, c.decided_by, d.full_name AS decided_by_name, c.decided_at, c.decision_note, c.cleared_at,
                (SELECT count(*) FROM receipt r WHERE r.claim_id = c.id)::int AS receipt_count,
                (SELECT count(*) FROM claim_approval s WHERE s.claim_id = c.id)::int AS approval_levels,
@@ -154,6 +168,7 @@ public static class ClaimEndpoints
         JOIN app_user e ON e.id = c.employee_id
         LEFT JOIN category k ON k.id = c.category_id
         LEFT JOIN app_user d ON d.id = c.decided_by
+        LEFT JOIN app_user x ON x.id = c.exception_by
         LEFT JOIN LATERAL (
             SELECT s.level, s.approver_id, a.full_name AS approver_name
             FROM claim_approval s JOIN app_user a ON a.id = s.approver_id
@@ -167,9 +182,19 @@ public static class ClaimEndpoints
     /// <summary>Claims in which the caller is one of the approvers, at any level.</summary>
     public const string ApproverOf = "EXISTS (SELECT 1 FROM claim_approval s WHERE s.claim_id = c.id AND s.approver_id = @userId)";
 
+    /// <summary>
+    /// The caller filed this claim, and so is not told that it is above a limit:
+    /// they get it without those flags, the mark, or the exception. A super
+    /// admin sees their own as it is.
+    /// </summary>
+    public static bool Veiled(Current me, ClaimRow c) => c.EmployeeId == me.UserId && !me.IsSuperAdmin;
+
+    /// <summary>What the history leaves out for the person who filed the claim.</summary>
+    private static readonly string[] VeiledEvents = ["exception_allowed", "exception_cleared"];
+
     public static object Shape(ClaimRow c) => Shape(c, default);
 
-    public static object Shape(ClaimRow c, Talk talk) => new
+    public static object Shape(ClaimRow c, Talk talk, bool veiled = false) => new
     {
         id = c.Id, claim_no = c.ClaimNo, kind = c.Kind,
         place = c.Place, amount_home = c.AmountHome, offsite_status = c.OffsiteStatus, offsite_amount = c.OffsiteAmount, offsite_note = c.OffsiteNote, offsite_reply = c.OffsiteReply,
@@ -179,7 +204,9 @@ public static class ClaimEndpoints
         vendor = c.Vendor, spent_on = c.SpentOn, period = c.Period, currency = c.Currency, amount = c.Amount, tax_amount = c.TaxAmount,
         notes = c.Notes, status = c.Status,
         meal = c.MealKind is null ? null : new { kind = c.MealKind, people = JsonDocument.Parse(c.MealPeople).RootElement.Clone(), pax = c.MealPax, words = c.Meal.Words },
-        policy_flags = JsonDocument.Parse(c.PolicyFlags).RootElement.Clone(),
+        policy_flags = JsonDocument.Parse(veiled ? PolicyEngine.Veil(c.PolicyFlags) : c.PolicyFlags).RootElement.Clone(),
+        over_limit = c.OverLimit && !veiled,
+        exception = c.ExceptionAt is null || veiled ? null : new { note = c.ExceptionNote, by_name = c.ExceptionByName, at = c.ExceptionAt },
         submitted_at = c.SubmittedAt, decided_by_name = c.DecidedByName, decided_at = c.DecidedAt, decision_note = c.DecisionNote,
         cleared_at = c.ClearedAt, receipt_count = c.ReceiptCount,
         approval_levels = c.ApprovalLevels, waiting_level = c.WaitingLevel, waiting_on_id = c.WaitingOn, waiting_on_name = c.WaitingOnName,
@@ -231,7 +258,7 @@ public static class ClaimEndpoints
             return Results.Ok(await Detail(conn, me, claim));
         }).RequireAuthorization(Policies.User);
 
-        g.MapPost("/", async (ClaimInput input, HttpContext http, Db db) =>
+        g.MapPost("/", async (ClaimInput input, HttpContext http, Db db, Mailer mailer) =>
         {
             var me = Current.From(http.User);
             Validate(input);
@@ -247,13 +274,14 @@ public static class ClaimEndpoints
             await SaveMeal(conn, tx, id, await MealOf.From(conn, tx, me.CompanyId, me.UserId, input.CategoryId, input.MealKind, input.MealPeople, input.MealPax));
             await Event(conn, tx, id, me.UserId, "created", null, null, http);
             await Audit.Log(conn, tx, http, me, "claim.create", "claim", id, $"Created claim \"{input.Title.Trim()}\" for {input.Amount:0.##}", new { input.Amount, input.SpentOn, input.CategoryId });
-            if (input.Submit) await Submit(conn, tx, me, id, http);
+            var over = input.Submit && await Submit(conn, tx, me, id, http);
             await tx.CommitAsync();
+            if (over) TellSuperAdmins(db, mailer, id);
             var claim = await Load(conn, me, id);
             return Results.Created($"/api/v1/claims/{id}", await Detail(conn, me, claim));
         }).RequireAuthorization(Policies.User);
 
-        g.MapPut("/{id:guid}", async (Guid id, ClaimInput input, HttpContext http, Db db) =>
+        g.MapPut("/{id:guid}", async (Guid id, ClaimInput input, HttpContext http, Db db, Mailer mailer) =>
         {
             var me = Current.From(http.User);
             Validate(input);
@@ -284,20 +312,23 @@ public static class ClaimEndpoints
             await AttachReceipts(conn, tx, me, id, input.ReceiptIds);
             await Event(conn, tx, id, me.UserId, "updated", changes.Count == 0 ? "Saved with nothing changed." : $"Changed: {string.Join(", ", changes.Select(c => c.Label.ToLowerInvariant()))}.", new { changes }, http);
             await Audit.Log(conn, tx, http, me, approverEditable ? "claim.edit_as_approver" : "claim.update", "claim", id, approverEditable ? $"Edited submitted claim #{claim.ClaimNo} \"{input.Title.Trim()}\" ({claim.EmployeeName}) to {input.Amount:0.##}" : $"Updated claim \"{input.Title.Trim()}\" to {input.Amount:0.##}", new { changes });
-            if (input.Submit) await Submit(conn, tx, me, id, http);
+            // An approver's change is checked against the limits again, so it cannot carry the claim over one unseen.
+            var over = approverEditable ? await Recheck(conn, tx, me, claim, http) : input.Submit && await Submit(conn, tx, me, id, http);
             await tx.CommitAsync();
+            if (over) TellSuperAdmins(db, mailer, id);
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
         }).RequireAuthorization(Policies.User);
 
-        g.MapPost("/{id:guid}/submit", async (Guid id, HttpContext http, Db db) =>
+        g.MapPost("/{id:guid}/submit", async (Guid id, HttpContext http, Db db, Mailer mailer) =>
         {
             var me = Current.From(http.User);
             await using var conn = await db.Open();
             await using var tx = await conn.BeginTransactionAsync();
             var claim = await Load(conn, me, id, tx);
             if (claim.EmployeeId != me.UserId) throw ApiException.Forbidden("Only the claimant can submit a claim");
-            await Submit(conn, tx, me, id, http);
+            var over = await Submit(conn, tx, me, id, http);
             await tx.CommitAsync();
+            if (over) TellSuperAdmins(db, mailer, id);
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
         }).RequireAuthorization(Policies.User);
 
@@ -306,7 +337,7 @@ public static class ClaimEndpoints
         {
             var me = Current.From(http.User);
             await using var conn = await db.Open();
-            var n = await conn.ExecuteAsync("UPDATE claim SET status = 'draft', submitted_at = NULL, updated_at = now() WHERE id = @id AND employee_id = @userId AND status = 'submitted' AND kind = 'expense'", new { id, userId = me.UserId });
+            var n = await conn.ExecuteAsync("UPDATE claim SET status = 'draft', submitted_at = NULL, over_limit = false, exception_note = NULL, exception_by = NULL, exception_at = NULL, updated_at = now() WHERE id = @id AND employee_id = @userId AND status = 'submitted' AND kind = 'expense'", new { id, userId = me.UserId });
             if (n == 0) throw ApiException.Conflict("not_withdrawable", "Only your own submitted claims can be withdrawn");
             await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id });
             await Event(conn, null, id, me.UserId, "withdrawn", null, http: http);
@@ -354,6 +385,32 @@ public static class ClaimEndpoints
             await tx.CommitAsync();
             return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
         }).RequireAuthorization(Policies.User);
+
+        // The super admin allows a claim above its limit as an exception, and says why. If its approvers are done with
+        // it, that approves it; if not, it goes on through them and is approved when the last of them has.
+        g.MapPost("/{id:guid}/exception", async (Guid id, ExceptionRequest req, HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            var note = req.Note?.Trim();
+            if (string.IsNullOrEmpty(note)) throw ApiException.Validation("Say why this is allowed above the limit");
+            if (note.Length > 1000) throw ApiException.Validation("Keep the reason under 1000 characters");
+            await using var conn = await db.Open();
+            await using var tx = await conn.BeginTransactionAsync();
+            var claim = await Load(conn, me, id, tx, forUpdate: true);
+            if (claim.EmployeeId == me.UserId) throw ApiException.Forbidden("Nobody allows an exception on their own claim");
+            if (claim.Status != "submitted" || !claim.OverLimit) throw ApiException.Conflict("not_over_limit", "Only a claim that is waiting and above its limit can be allowed as an exception");
+            if (claim.ExceptionAt is not null) throw ApiException.Conflict("already_allowed", "This claim was already allowed as an exception");
+            await AllowException(conn, tx, me, claim, note, http);
+            if (claim.WaitingOn is null)
+            {
+                // Nothing of this reaches the person who filed it: the reason stays with the exception.
+                await conn.ExecuteAsync("UPDATE claim SET status = 'approved', decided_by = @userId, decided_at = now(), decision_note = NULL, updated_at = now() WHERE id = @id", new { id, userId = me.UserId }, tx);
+                await Event(conn, tx, id, me.UserId, "approved", null, http: http);
+                await Audit.Log(conn, tx, http, me, "approval.approve", "claim", id, $"Approved claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##} as an exception", new { exception = true, levels = claim.ApprovalLevels });
+            }
+            await tx.CommitAsync();
+            return Results.Ok(await Detail(conn, me, await Load(conn, me, id)));
+        }).RequireAuthorization(Policies.SuperAdmin);
 
         // One day's daily allowance, taken off: it stays on the sheet as rejected, so it is not paid and the clock does not add it again.
         g.MapPost("/{id:guid}/unapprove", async (Guid id, UnapproveRequest? req, HttpContext http, Db db) =>
@@ -432,24 +489,110 @@ public static class ClaimEndpoints
         if (n != receiptIds.Distinct().Count()) throw ApiException.Validation("One or more receipts are missing or belong to another claim");
     }
 
-    public static async Task Submit(NpgsqlConnection conn, NpgsqlTransaction tx, Current me, Guid id, HttpContext? http = null)
+    /// <summary>
+    /// Records that the super admin allows a claim above its limit, and why. The
+    /// reason is kept with the exception, away from the notes the person who
+    /// filed the claim can read.
+    /// </summary>
+    public static async Task AllowException(NpgsqlConnection conn, NpgsqlTransaction tx, Current me, ClaimRow claim, string note, HttpContext http)
+    {
+        await conn.ExecuteAsync("UPDATE claim SET exception_note = @note, exception_by = @userId, exception_at = now(), updated_at = now() WHERE id = @id", new { id = claim.Id, userId = me.UserId, note }, tx);
+        await Event(conn, tx, claim.Id, me.UserId, "exception_allowed", note, http: http);
+        await Audit.Log(conn, tx, http, me, "approval.exception", "claim", claim.Id,
+            $"Allowed claim #{claim.ClaimNo} \"{claim.Title}\" of {claim.EmployeeName} for {claim.Amount:0.##} as an exception above its limit: {note}",
+            new { note, limits = PolicyEngine.Limits(claim.PolicyFlags) });
+    }
+
+    /// <summary>
+    /// A submitted claim after an approver changed it: its flags are worked out
+    /// again. If it is now above a limit it falls under the hold, and if it no
+    /// longer is, the hold goes. An exception already allowed stands only while
+    /// the amount has not gone up. True when the claim has just come under the
+    /// hold, so the super admins are to be told.
+    /// </summary>
+    private static async Task<bool> Recheck(NpgsqlConnection conn, NpgsqlTransaction tx, Current me, ClaimRow before, HttpContext http)
+    {
+        var now = await conn.QuerySingleAsync<ClaimRow>(ClaimSql + " WHERE c.id = @id", new { id = before.Id }, tx);
+        // What would stop a submission does not stop an approver's correction; the rest travels with the claim as before.
+        var flags = (await PolicyEngine.Evaluate(conn, me.CompanyId, now.EmployeeId, now.Id, now.CategoryId, now.Amount, now.SpentOn, now.ReceiptCount > 0, now.Vendor, tx)).Where(f => f.Severity != "block").ToList();
+        var over = PolicyEngine.OverLimit(flags) && now.EmployeeRole != Roles.SuperAdmin;
+        var keeps = over && before.ExceptionAt is not null && now.Amount <= before.Amount;
+        await conn.ExecuteAsync("""
+            UPDATE claim SET policy_flags = @flags::jsonb, over_limit = @over,
+                             exception_note = CASE WHEN @keeps THEN exception_note END,
+                             exception_by = CASE WHEN @keeps THEN exception_by END,
+                             exception_at = CASE WHEN @keeps THEN exception_at END
+            WHERE id = @id
+            """, new { id = now.Id, flags = JsonSerializer.Serialize(flags, JsonOpts), over, keeps }, tx);
+        if (before.ExceptionAt is not null && !keeps)
+            await Event(conn, tx, now.Id, me.UserId, "exception_cleared", over ? "The amount went up, so the exception no longer covers it." : "No longer above the limit.", http: http);
+        return over && !keeps && !before.Held;
+    }
+
+    /// <summary>
+    /// Mails the super admins that a claim above its limit is waiting, once the
+    /// change is saved. Off the request, so nobody waits on the mail server; the
+    /// list on their home screen is there whether or not mail is set up.
+    /// </summary>
+    public static void TellSuperAdmins(Db db, Mailer mailer, Guid claimId)
+    {
+        if (!mailer.CanSend) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await using var conn = await db.Open();
+                var claim = await conn.QuerySingleOrDefaultAsync<ClaimRow>(ClaimSql + " WHERE c.id = @claimId", new { claimId });
+                if (claim is null || claim.Status != "submitted" || !claim.Held) return;
+                var approvers = (await Approvals.Steps(conn, claimId)).Where(s => s.Status == "pending").Select(s => s.ApproverName).ToList();
+                var people = await conn.QueryAsync<(string email, string full_name)>("""
+                    SELECT u.email::text AS email, u.full_name FROM app_user u
+                    WHERE u.company_id = (SELECT company_id FROM claim WHERE id = @claimId) AND u.role = 'super_admin' AND u.is_active AND u.id <> @employeeId
+                    """, new { claimId, employeeId = claim.EmployeeId });
+                var notice = new Mailer.OverLimitNotice(claim.Id, claim.ClaimNo, claim.Title, claim.EmployeeName, claim.Currency, claim.Amount, claim.CategoryName, claim.SpentOn, PolicyEngine.Limits(claim.PolicyFlags), approvers);
+                foreach (var (email, name) in people) await mailer.SendOverLimit(email, name, notice);
+            }
+            catch (Exception ex)
+            {
+                mailer.Failed(ex, $"the over-limit alert for claim {claimId}");
+            }
+        });
+    }
+
+    /// <summary>Submits a claim. True when it is above a limit and so waits for the super admin, who is to be told once the change is saved (TellSuperAdmins).</summary>
+    public static async Task<bool> Submit(NpgsqlConnection conn, NpgsqlTransaction tx, Current me, Guid id, HttpContext? http = null)
     {
         var claim = await conn.QuerySingleAsync<ClaimRow>(ClaimSql + " WHERE c.id = @id", new { id }, tx);
         if (claim.IsAllowance) throw ApiException.Conflict("allowance", "A daily allowance entry is not submitted; an administrator approves it again");
         if (claim.Status is not ("draft" or "rejected")) throw ApiException.Conflict("not_submittable", $"A {claim.Status} claim cannot be submitted");
-        var flags = await PolicyEngine.Evaluate(conn, me.CompanyId, claim.EmployeeId, id, claim.CategoryId, claim.Amount, claim.SpentOn, claim.ReceiptCount > 0, claim.Vendor);
+        var flags = await PolicyEngine.Evaluate(conn, me.CompanyId, claim.EmployeeId, id, claim.CategoryId, claim.Amount, claim.SpentOn, claim.ReceiptCount > 0, claim.Vendor, tx);
         var blocking = flags.Where(f => f.Severity == "block").ToList();
-        if (blocking.Count > 0) throw new ApiException(422, "policy_blocked", blocking[0].Message, new { flags });
-        await conn.ExecuteAsync("UPDATE claim SET status = 'submitted', submitted_at = now(), policy_flags = @flags::jsonb, decided_by = NULL, decided_at = NULL, decision_note = NULL, updated_at = now() WHERE id = @id",
-            new { id, flags = JsonSerializer.Serialize(flags, JsonOpts) }, tx);
+        // The person submitting is not told about limits, here either.
+        if (blocking.Count > 0) throw new ApiException(422, "policy_blocked", blocking[0].Message, new { flags = me.IsSuperAdmin ? flags : PolicyEngine.Veil(flags) });
+        // Above a limit: it goes through its approvers as usual and then waits for the super admin. A super admin's own claims have nobody above them to ask.
+        var over = PolicyEngine.OverLimit(flags) && claim.EmployeeRole != Roles.SuperAdmin;
+        // The flags the person is told about: every one that is not about a limit.
+        var told = over ? PolicyEngine.Veil(flags).Count : flags.Count;
+        await conn.ExecuteAsync("""
+            UPDATE claim SET status = 'submitted', submitted_at = now(), policy_flags = @flags::jsonb, over_limit = @over,
+                             exception_note = NULL, exception_by = NULL, exception_at = NULL,
+                             decided_by = NULL, decided_at = NULL, decision_note = NULL, updated_at = now()
+            WHERE id = @id
+            """, new { id, flags = JsonSerializer.Serialize(flags, JsonOpts), over }, tx);
         // Someone whose claims need no approval: it is approved here and now, and no approver ever sees it in their queue.
         if (await Approvals.IsAutomatic(conn, claim.EmployeeId, tx))
         {
             await conn.ExecuteAsync("DELETE FROM claim_approval WHERE claim_id = @id", new { id }, tx);
-            await Event(conn, tx, id, me.UserId, "submitted", flags.Count == 0 ? null : $"{flags.Count} policy flag(s).", http: http);
+            await Event(conn, tx, id, me.UserId, "submitted", told == 0 ? null : $"{told} policy flag(s).", http: http);
+            if (over)
+            {
+                // Not this one: it is above its limit, so it waits for the super admin like anybody's.
+                await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}; above its limit, so it waits for the super admin", new { flags = flags.Count, levels = 0, over_limit = true });
+                return true;
+            }
             await Approvals.ApproveAutomatically(conn, tx, claimId: id);
             await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}; approved automatically", new { flags = flags.Count, levels = 0, automatic = true });
-            return;
+            return false;
         }
         // The claim takes its own copy of the person's approvers, in order. With none, it waits for a super admin, if there is another one.
         var levels = await Approvals.Start(conn, tx, id, claim.EmployeeId);
@@ -458,10 +601,11 @@ public static class ClaimEndpoints
             throw ApiException.Conflict("no_approver", "Nobody is set to approve your claims yet. Approvers are named under People; ask an administrator if you cannot change yours.");
         var first = levels == 0 ? null : await conn.ExecuteScalarAsync<string?>(
             "SELECT a.full_name FROM claim_approval s JOIN app_user a ON a.id = s.approver_id WHERE s.claim_id = @id AND s.level = 1", new { id }, tx);
-        var notes = new[] { first is null ? null : levels == 1 ? $"Goes to {first}." : $"Goes to {first} first; {levels} approvals in all.", flags.Count == 0 ? null : $"{flags.Count} policy flag(s)." };
+        var notes = new[] { first is null ? null : levels == 1 ? $"Goes to {first}." : $"Goes to {first} first; {levels} approvals in all.", told == 0 ? null : $"{told} policy flag(s)." };
         var said = string.Join(" ", notes.Where(n => n is not null));
         await Event(conn, tx, id, me.UserId, "submitted", said.Length == 0 ? null : said, http: http);
-        await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}", new { flags = flags.Count, levels });
+        await Audit.Log(conn, tx, http, me, "claim.submit", "claim", id, $"Submitted claim #{claim.ClaimNo} \"{claim.Title}\" for {claim.Amount:0.##}{(over ? "; above its limit" : "")}", new { flags = flags.Count, levels, over_limit = over });
+        return over;
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
@@ -529,6 +673,7 @@ public static class ClaimEndpoints
     public static async Task<object> Detail(NpgsqlConnection conn, Current me, ClaimRow claim)
     {
         var own = claim.EmployeeId == me.UserId;
+        var veiled = Veiled(me, claim);
         // A daily allowance entry is nobody's to edit, submit or delete; an administrator un-approves the day or approves it again.
         var ownEditable = own && !claim.IsAllowance && (claim.Status is "draft" or "rejected");
         var decides = claim.Open && me.MayDecide(claim.EmployeeId, claim.WaitingOn);
@@ -536,7 +681,7 @@ public static class ClaimEndpoints
         var lines = await conn.QueryAsync<LineRow>("SELECT id, description, quantity, unit_price, amount FROM claim_line WHERE claim_id = @id ORDER BY sort_order", new { id = claim.Id });
         var receipts = await conn.QueryAsync<ReceiptEndpoints.ReceiptRow>(ReceiptEndpoints.ReceiptSql + " WHERE claim_id = @id ORDER BY created_at", new { id = claim.Id });
         var approvals = await Approvals.Steps(conn, claim.Id);
-        var events = await conn.QueryAsync<EventRow>("SELECT ev.id, ev.action, ev.note, a.full_name AS actor_name, ev.created_at, ev.details::text AS details, ev.ip FROM claim_event ev LEFT JOIN app_user a ON a.id = ev.actor_id WHERE ev.claim_id = @id ORDER BY ev.created_at, (ev.action <> 'created')", new { id = claim.Id });
+        var events = await conn.QueryAsync<EventRow>("SELECT ev.id, ev.action, ev.note, a.full_name AS actor_name, ev.created_at, ev.details::text AS details, ev.ip FROM claim_event ev LEFT JOIN app_user a ON a.id = ev.actor_id WHERE ev.claim_id = @id ORDER BY ev.created_at, (ev.action <> 'created'), (ev.action IN ('approved', 'offsite_approved'))", new { id = claim.Id });
         var comments = (await conn.QueryAsync<CommentRow>("""
             SELECT m.id, m.author_id, a.full_name AS author_name, a.role::text AS author_role, (m.author_id = @employeeId) AS by_claimant,
                    EXISTS(SELECT 1 FROM claim_approval s WHERE s.claim_id = m.claim_id AND s.approver_id = m.author_id) AS by_approver,
@@ -552,7 +697,7 @@ public static class ClaimEndpoints
             """, new { id = claim.Id, userId = me.UserId });
         return new
         {
-            claim = Shape(claim, new Talk(comments.Count, 0)),
+            claim = Shape(claim, new Talk(comments.Count, 0), veiled),
             lines,
             receipts = receipts.Select(ReceiptEndpoints.Shape),
             // Each level in order: whose it is and what they decided. On a rejected claim the levels after the rejection were never reached.
@@ -570,7 +715,7 @@ public static class ClaimEndpoints
                 is_new = m.AuthorId != me.UserId && (seen is null || m.CreatedAt > seen),
             }),
             // The claim's whole history. Where an action came from is for administrators only.
-            events = events.Select(e => new
+            events = events.Where(e => !veiled || !VeiledEvents.Contains(e.Action)).Select(e => new
             {
                 id = e.Id, action = e.Action, note = e.Note, actor_name = e.ActorName, created_at = e.CreatedAt,
                 details = JsonDocument.Parse(e.Details).RootElement.Clone(), ip = me.IsReviewer ? e.Ip : null,
@@ -582,6 +727,10 @@ public static class ClaimEndpoints
                 can_withdraw = own && claim.Status == "submitted" && !claim.IsAllowance,
                 can_delete = ownEditable,
                 can_decide = decides,
+                // A claim above its limit: the super admin may allow it as an exception at any point. And when their
+                // approval would be the last one it needs, approving it is allowing it, so it needs the reason.
+                can_allow_exception = me.IsSuperAdmin && !own && claim.Status == "submitted" && claim.Held,
+                approve_needs_reason = decides && me.IsSuperAdmin && claim.Status == "submitted" && claim.Held && Approvals.IsLast(approvals, me.UserId),
                 can_comment = true,
                 can_unapprove = rules && claim.Status == "approved",
                 can_reapprove = rules && claim.Status == "rejected" && claim.AmountHome is not null,

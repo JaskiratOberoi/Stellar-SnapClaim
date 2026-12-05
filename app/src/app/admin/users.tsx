@@ -17,7 +17,7 @@ import { Presence } from '@/motion/presence';
 import { Tap } from '@/motion/tap';
 import { api, describeError } from '@/services/api';
 import { approversPhrase, formatDate, formatDateTime, formatMoney, parseIsoDate, todayIso, toIso } from '@/services/format';
-import type { Role, User } from '@/services/types';
+import type { Grade, Role, User } from '@/services/types';
 
 const ROLES: { value: Role; label: string; tone: ToneName }[] = [
   { value: 'employee', label: 'Employee', tone: 'sage' },
@@ -40,6 +40,8 @@ type Form = {
   is_active: boolean;
   /** Their claims need no approval. Only a super admin sees or sets this. */
   auto_approve: boolean;
+  /** The grade they are placed in; empty for none. */
+  grade_id: string;
   /** The daily allowance as typed (empty for none): a day at home, a day offsite; whether Sundays are paid, and the first day it applies to. */
   daily_allowance: string;
   daily_allowance_offsite: string;
@@ -59,7 +61,7 @@ function temporaryPassword(): string {
 /** A date as people here type it: DD/MM/YYYY. */
 const dmy = (iso: string) => iso.split('-').reverse().join('/');
 
-const blank = (): Form => ({ email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true, auto_approve: false, daily_allowance: '', daily_allowance_offsite: '', da_sundays: false, da_from: dmy(todayIso()) });
+const blank = (): Form => ({ email: '', full_name: '', role: 'employee', approver_ids: [], employee_code: '', department: '', password: '', is_active: true, auto_approve: false, grade_id: '', daily_allowance: '', daily_allowance_offsite: '', da_sundays: false, da_from: dmy(todayIso()) });
 
 export default function UsersScreen() {
   const theme = useTheme();
@@ -69,6 +71,8 @@ export default function UsersScreen() {
   const roles = seniorRoles ? ROLES : ROLES.filter((r) => !SENIOR.includes(r.value));
   const mayEdit = (u: User) => seniorRoles || !SENIOR.includes(u.role);
   const { data, error, loading, reload } = useRequest(() => api<{ items: User[] }>('/api/v1/users?includeInactive=true'), []);
+  // The grades people can be placed in. The super admin names them, and sets their limits, under Spending policy.
+  const grades = useRequest(() => api<{ items: Grade[] }>('/api/v1/admin/grades'), []).data?.items ?? [];
   const [editing, setEditing] = useState<User | 'new' | null>(null);
   const [form, setForm] = useState<Form>(blank);
   // Once someone types a start date for the allowance, changing the amount or the Sunday rule no longer moves it to today.
@@ -99,6 +103,7 @@ export default function UsersScreen() {
             password: '',
             is_active: u.is_active,
             auto_approve: u.auto_approve ?? false,
+            grade_id: u.grade_id ?? '',
             daily_allowance: u.daily_allowance ? String(u.daily_allowance) : '',
             daily_allowance_offsite: u.daily_allowance_offsite ? String(u.daily_allowance_offsite) : '',
             da_sundays: u.da_sundays ?? false,
@@ -136,6 +141,8 @@ export default function UsersScreen() {
         password: form.password || null,
         // Only a super admin may say whose claims need no approval; anyone else leaves it as it is.
         auto_approve: seniorRoles ? form.auto_approve : undefined,
+        // No grade is said with the empty id; leaving the field out would leave the grade as it is.
+        grade_id: form.grade_id || '00000000-0000-0000-0000-000000000000',
         daily_allowance: allowance,
         daily_allowance_offsite: offsite,
         da_from: (allowance > 0 || offsite > 0) && fromDate ? toIso(fromDate) : null,
@@ -188,6 +195,22 @@ export default function UsersScreen() {
                     <Chip key={r.value} label={r.label} tone={r.tone} selected={form.role === r.value} onPress={() => setForm({ ...form, role: r.value })} />
                   ))}
                 </View>
+                {grades.length > 0 ? (
+                  <>
+                    <ThemedText type="label" themeColor="textMuted">
+                      Grade
+                    </ThemedText>
+                    <View style={styles.chips}>
+                      <Chip label="No grade" selected={form.grade_id === ''} onPress={() => setForm({ ...form, grade_id: '' })} />
+                      {grades.map((g) => (
+                        <Chip key={g.id} label={g.name} tone="indigo" selected={form.grade_id === g.id} onPress={() => setForm({ ...form, grade_id: g.id })} />
+                      ))}
+                    </View>
+                    <ThemedText type="small" themeColor="textSecondary">
+                      {seniorRoles ? 'A grade can have spending limits of its own. You name grades and set their limits under Spending policy.' : 'The grade decides which spending limits apply to them. The super admin names the grades.'}
+                    </ThemedText>
+                  </>
+                ) : null}
                 <ThemedText type="label" themeColor="textMuted">
                   {form.auto_approve ? 'Approval' : 'Approvers, in order'}
                 </ThemedText>
@@ -209,7 +232,7 @@ export default function UsersScreen() {
                 ) : null}
                 <ThemedText type="small" themeColor="textSecondary">
                   {form.auto_approve
-                    ? `Their claims are approved the moment they are submitted, and nobody is asked. The policy check still applies${editing !== 'new' && !editing.auto_approve ? '; saving also approves any claim of theirs that is waiting now' : ''}.`
+                    ? `Their claims are approved the moment they are submitted, and nobody is asked. The policy check still applies, and a claim above a spending limit still waits for the super admin${editing !== 'new' && !editing.auto_approve ? '; saving also approves any claim of theirs that is waiting now' : ''}.`
                     : chainNames.length === 0
                     ? 'Nobody yet. Tap a person to add them as an approver.'
                     : chainNames.length === 1
@@ -362,6 +385,7 @@ export default function UsersScreen() {
                       {[u.employee_code, u.department, u.email].filter(Boolean).join(' · ')}
                     </ThemedText>
                     <ThemedText type="caption" themeColor="textMuted" numberOfLines={1}>
+                      {u.grade_name ? `${u.grade_name} · ` : ''}
                       {u.auto_approve ? 'Claims are approved automatically' : approversPhrase(u) ? `Claims go to ${approversPhrase(u)}` : 'No approver set'}
                       {u.daily_allowance || u.daily_allowance_offsite
                         ? ` · Allowance ${[u.daily_allowance ? `${formatMoney(u.daily_allowance, company?.currency)} home` : null, u.daily_allowance_offsite ? `${formatMoney(u.daily_allowance_offsite, company?.currency)} offsite` : null].filter(Boolean).join(', ')}`

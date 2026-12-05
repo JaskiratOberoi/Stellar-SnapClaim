@@ -1,6 +1,20 @@
 {
   "releases": [
     {
+      "id": "2026-12-05-limits-and-exceptions",
+      "version": "1.13",
+      "date": "2026-12-05",
+      "title": "Limits by grade and by person, and exceptions",
+      "items": [
+        "Spending limits can now be set for everyone, for a grade, or for one person, each for every category or for one. The most particular limit that is set applies.",
+        "The super admin names grades under Spending policy, and each person is placed in one under People.",
+        "A claim above its limit can still be filed. Its approvers and the administrators see that it is above the limit; the person who filed it is not told.",
+        "Such a claim goes through its approvers as usual and then waits for the super admin, who allows it as an exception, with a reason, or rejects it.",
+        "The super admin gets an email the moment one is filed, a list of them on the home screen, and a page of those waiting, allowed and rejected under Settings.",
+        "The limits themselves are now shown only to the super admin. Everyone still sees when a receipt is needed and how soon to submit."
+      ]
+    },
+    {
       "id": "2026-12-05-snap-in-browser",
       "version": "1.12",
       "date": "2026-12-05",

@@ -96,12 +96,16 @@ export default function ApprovalsScreen() {
       const onward = result.forwarded ?? [];
       const next = [...new Set(onward.map((f) => f.to))].join(' and ');
       const goes = onward.length === 0 ? '' : `. ${onward.length < result.decided.length ? `${onward.length} of them go` : onward.length === 1 ? 'It goes' : 'They go'} to ${next} next`;
-      setNotice(`${decision === 'approve' ? 'Approved' : 'Rejected'} ${pluralise(result.decided.length, 'claim')}${result.skipped.length ? `, ${result.skipped.length} skipped` : ''}${goes}`);
+      // A claim above its limit, where this approval would be the last: that takes a reason, given on the claim itself.
+      const needReason = result.skipped.filter((s) => s.reason === 'needs_exception').length;
+      const skipped = result.skipped.length - needReason;
+      const above = needReason === 0 ? '' : `. ${needReason === 1 ? '1 is' : `${needReason} are`} above the limit: open ${needReason === 1 ? 'it' : 'each'} to allow it as an exception, with a reason`;
+      setNotice(`${decision === 'approve' ? 'Approved' : 'Rejected'} ${pluralise(result.decided.length, 'claim')}${skipped ? `, ${skipped} skipped` : ''}${goes}${above}`);
       setSelected(new Set());
       setNote('');
       setRejecting(false);
       reload();
-      setTimeout(() => setNotice(null), 6000);
+      setTimeout(() => setNotice(null), needReason ? 12000 : 6000);
     } catch (err) {
       setNotice(describeError(err));
     } finally {

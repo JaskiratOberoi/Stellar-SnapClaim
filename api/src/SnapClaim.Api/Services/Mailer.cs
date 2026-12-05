@@ -5,9 +5,9 @@ using System.Text;
 namespace SnapClaim.Api.Services;
 
 /// <summary>
-/// Outgoing mail over SMTP, for the two messages the app sends: a password
-/// reset link, and a person's month of approved claims for the accounts
-/// mailbox. Off unless SNAPCLAIM_SMTP_HOST and a From address are set; with it
+/// Outgoing mail over SMTP, for the messages the app sends: a password reset
+/// link, a person's month of approved claims for the accounts mailbox, and
+/// word to the super admins that a claim above its limit is waiting. Off unless SNAPCLAIM_SMTP_HOST and a From address are set; with it
 /// off, a forgotten password goes to the person's administrators instead and
 /// "Send to accounts" says mail is not set up.
 /// </summary>
@@ -56,6 +56,58 @@ public sealed class Mailer(SnapClaimOptions options, ILogger<Mailer> log)
             """;
         return await Send(to, name, "Reset your SnapClaim password", text, html);
     }
+
+    /// <summary>A claim above its spending limit, as the super admins are told of it.</summary>
+    public sealed record OverLimitNotice(Guid ClaimId, long ClaimNo, string Title, string Employee, string Currency, decimal Amount, string? Category, DateOnly SpentOn, IReadOnlyList<string> Limits, IReadOnlyList<string> Approvers);
+
+    /// <summary>Tells one super admin that a claim above its limit has been filed and waits for them.</summary>
+    public async Task<bool> SendOverLimit(string to, string name, OverLimitNotice n)
+    {
+        var first = name.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "there";
+        var amount = $"{n.Currency} {n.Amount:N2}";
+        var link = options.PublicUrl.Length > 0 ? $"{options.PublicUrl}/claim/{n.ClaimId}" : null;
+        var route = n.Approvers.Count == 0
+            ? "It is waiting for you now: allow it as an exception, with a reason, or reject it."
+            : $"It goes to {string.Join(", then ", n.Approvers)} first, and then waits for you: allow it as an exception, with a reason, or reject it. You can also allow it now.";
+        var quiet = $"{n.Employee} is not told that it is above the limit.";
+        var what = $"{n.Employee} filed claim #{n.ClaimNo}, \"{n.Title}\", for {amount}{(n.Category is null ? "" : $" under {n.Category}")}, spent on {n.SpentOn:d MMM yyyy}. It is above the spending limit:";
+        var text = $"""
+            Hello {first},
+
+            {what}
+
+            {string.Join("\n", n.Limits.Select(l => "- " + l))}
+
+            {route}
+
+            {quiet}
+            {(link is null ? "" : "\n" + link + "\n")}
+            SnapClaim
+            """;
+        static string E(string s) => WebUtility.HtmlEncode(s);
+        var html = $"""
+            <!doctype html>
+            <html><body style="margin:0;padding:32px 16px;background:#F6F4EF;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#242321;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;background:#FBFAF7;border:1px solid #E5E1D9;border-radius:20px;">
+                  <tr><td style="padding:32px;">
+                    <p style="margin:0 0 20px;font-family:Georgia,'Times New Roman',serif;font-size:22px;">SnapClaim</p>
+                    <h1 style="margin:0 0 12px;font-family:Georgia,'Times New Roman',serif;font-weight:400;font-size:28px;line-height:36px;">A claim above the limit</h1>
+                    <p style="margin:0 0 16px;font-size:16px;line-height:24px;color:#6B675F;">Hello {E(first)}. {E(what)}</p>
+                    {string.Join("", n.Limits.Select(l => $"""<p style="margin:0 0 8px;padding:12px 16px;background:#F3EBDD;border-radius:12px;font-size:15px;line-height:22px;">{E(l)}</p>"""))}
+                    <p style="margin:16px 0 24px;font-size:16px;line-height:24px;color:#6B675F;">{E(route)}</p>
+                    {(link is null ? "" : $"""<p style="margin:0 0 24px;"><a href="{E(link)}" style="display:inline-block;background:#718B78;color:#FFFFFF;text-decoration:none;font-weight:600;font-size:15px;padding:12px 24px;border-radius:999px;">Open the claim</a></p>""")}
+                    <p style="margin:0;font-size:14px;line-height:20px;color:#6B675F;">{E(quiet)}</p>
+                  </td></tr>
+                </table>
+              </td></tr></table>
+            </body></html>
+            """;
+        return await Send(to, name, $"Above the limit: claim #{n.ClaimNo} from {n.Employee}, {amount}", text, html);
+    }
+
+    /// <summary>A background send that could not even start: logged, as a failed send is.</summary>
+    public void Failed(Exception ex, string what) => log.LogError(ex, "Could not send {What}", what);
 
     /// <summary>A file that travels with a message.</summary>
     public sealed record MailFile(string Name, string ContentType, byte[] Bytes);

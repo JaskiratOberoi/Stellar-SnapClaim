@@ -94,7 +94,9 @@ public static partial class ReportEndpoints
                 GROUP BY k.name ORDER BY approved_amount DESC
                 """, new { companyId = me.CompanyId, period });
             var flagged = await conn.QueryAsync<ClaimEndpoints.ClaimRow>(ClaimEndpoints.ClaimSql + " WHERE c.company_id = @companyId AND c.period = @period AND c.status <> 'draft' AND c.policy_flags <> '[]'::jsonb ORDER BY c.amount DESC", new { companyId = me.CompanyId, period });
-            return Results.Ok(new { month, by_employee = byEmployee, by_category = byCategory, flagged = flagged.Select(ClaimEndpoints.Shape) });
+            return Results.Ok(new { month, by_employee = byEmployee, by_category = byCategory, 
+                // An administrator's own claims come without what they are not told about them.
+                flagged = flagged.Where(c => !ClaimEndpoints.Veiled(me, c) || PolicyEngine.Veil(c.PolicyFlags) != "[]").Select(c => ClaimEndpoints.Shape(c, default, ClaimEndpoints.Veiled(me, c))) });
         });
 
         // Export: one person's month, and nobody else's. Every claim they submitted, each with where it stands:

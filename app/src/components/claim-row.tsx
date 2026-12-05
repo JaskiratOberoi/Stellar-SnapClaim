@@ -39,7 +39,8 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
         ? level && `L${level.slice(1)}`
         : claim.waiting_on_name
           ? [`With ${claim.waiting_on_name}`, level].filter(Boolean).join(' · ')
-          : null;
+          : // Nobody's level: it has no approvers, or they have all approved it and the super admin has the last word.
+            'With the super admin';
   // A day's allowance is its date and nothing else: it has no vendor and needs no receipt.
   const allowance = claim.kind === 'allowance';
   // In an approver's queue it is a day someone asks to have paid as offsite: say where they went, and show the amount asked for.
@@ -88,6 +89,14 @@ export function ClaimRow({ claim, showEmployee, showStatus = true, selected, onT
               <SymbolView name={{ ios: 'exclamationmark.triangle.fill', android: 'warning', web: 'warning' }} size={13} tintColor={theme.warning} />
               <ThemedText type="caption" style={{ color: theme.warning, fontWeight: 600, flexShrink: 1 }} numberOfLines={1}>
                 {claim.policy_flags.length === 1 ? claim.policy_flags[0].message : `${claim.policy_flags.length} policy flags`}
+              </ThemedText>
+            </View>
+          ) : null}
+          {claim.exception ? (
+            <View style={styles.flag}>
+              <SymbolView name={{ ios: 'checkmark.seal.fill', android: 'verified', web: 'verified' }} size={13} tintColor={theme.success} />
+              <ThemedText type="caption" style={{ color: theme.success, fontWeight: 600, flexShrink: 1 }} numberOfLines={1}>
+                Allowed as an exception{claim.exception.by_name ? ` by ${claim.exception.by_name}` : ''}
               </ThemedText>
             </View>
           ) : null}

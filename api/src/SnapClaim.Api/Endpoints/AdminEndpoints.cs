@@ -20,11 +20,31 @@ public static class AdminEndpoints
     /// AutoApprove marks a person whose claims need no approval; only a super
     /// admin may change it, and leaving it out leaves it as it is.
     /// </para>
+    /// <para>
+    /// GradeId places the person in a grade, which may carry spending limits of
+    /// its own: leaving it out leaves it as it is, and the empty id takes them
+    /// out of any grade.
+    /// </para>
     public sealed record UserInput(string Email, string FullName, string Role, Guid? ManagerId, string? EmployeeCode, string? Department, string? Password, bool? IsActive, List<Guid>? ApproverIds,
-        decimal? DailyAllowance, bool? DaSundays, DateOnly? DaFrom, decimal? DailyAllowanceOffsite, bool? AutoApprove);
+        decimal? DailyAllowance, bool? DaSundays, DateOnly? DaFrom, decimal? DailyAllowanceOffsite, bool? AutoApprove, Guid? GradeId = null);
     public sealed record ResetPasswordRequest(string NewPassword);
     public sealed record CategoryInput(string Code, string Name, string? Icon, int? SortOrder, bool? IsActive);
     public sealed record RuleInput(Guid? CategoryId, decimal? MaxPerClaim, decimal? MaxPerMonth, decimal? ReceiptRequiredAbove, int? MaxDaysToSubmit, string? Notes);
+    public sealed record GradeInput(string? Name, int? SortOrder);
+
+    public sealed class GradeRow
+    {
+        public Guid Id { get; set; }
+        public string Name { get; set; } = "";
+        public int SortOrder { get; set; }
+        /// <summary>How many active people are placed in it.</summary>
+        public int People { get; set; }
+    }
+
+    private const string GradeSql = """
+        SELECT g.id, g.name, g.sort_order, (SELECT count(*) FROM app_user u WHERE u.grade_id = g.id AND u.is_active)::int AS people
+        FROM grade g WHERE g.company_id = @companyId
+        """;
 
     public static void Map(RouteGroupBuilder api)
     {
@@ -64,14 +84,15 @@ public static class AdminEndpoints
             await Approvals.Check(conn, me.CompanyId, null, chain);
             var allowance = await AllowanceFor(conn, me.CompanyId, input, new Allowances.Settings(), reactivated: false);
             if (input.AutoApprove == true) me.RequireSuperAdmin();
+            var grade = await GradeFor(conn, me.CompanyId, input.GradeId, (null, null));
             if (await conn.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM app_user WHERE email = @email)", new { email = input.Email.Trim() }))
                 throw ApiException.Conflict("email_taken", "A user with this email already exists");
             await using var tx = await conn.BeginTransactionAsync();
             var id = await conn.ExecuteScalarAsync<Guid>("""
-                INSERT INTO app_user(company_id, email, full_name, employee_code, department, password_hash, role, daily_allowance, daily_allowance_offsite, da_sundays, da_from, auto_approve)
-                VALUES (@companyId, @email, @name, @code, @dept, @hash, @role::user_role, @allowance, @offsite, @sundays, @from, @auto) RETURNING id
+                INSERT INTO app_user(company_id, email, full_name, employee_code, department, password_hash, role, daily_allowance, daily_allowance_offsite, da_sundays, da_from, auto_approve, grade_id)
+                VALUES (@companyId, @email, @name, @code, @dept, @hash, @role::user_role, @allowance, @offsite, @sundays, @from, @auto, @grade) RETURNING id
                 """, new { companyId = me.CompanyId, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), hash = Bootstrap.Hash(input.Password!), role = input.Role,
-                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom, auto = input.AutoApprove == true }, tx);
+                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom, auto = input.AutoApprove == true, grade = grade.Id }, tx);
             await Approvals.Save(conn, tx, id, chain, me.UserId);
             await Audit.Log(conn, tx, http, me, "user.create", "user", id, $"Added {input.FullName.Trim()} ({input.Email.Trim()}) as {input.Role}{(allowance.On ? $", daily allowance {allowance.DailyAllowance:0.##}" : "")}",
                 new { input.Role, approver_ids = chain, input.EmployeeCode, input.Department, daily_allowance = allowance.DailyAllowance, daily_allowance_offsite = allowance.DailyAllowanceOffsite, da_sundays = allowance.DaSundays, da_from = allowance.DaFrom });
@@ -105,6 +126,7 @@ public static class AdminEndpoints
             // Whether their claims need no approval: a super admin's call, and nobody else's.
             var auto = input.AutoApprove ?? existing.AutoApprove;
             if (auto != existing.AutoApprove) me.RequireSuperAdmin();
+            var grade = await GradeFor(conn, me.CompanyId, input.GradeId, (existing.GradeId, existing.GradeName));
             var allowanceChanged = allowance.DailyAllowance != before.DailyAllowance || allowance.DailyAllowanceOffsite != before.DailyAllowanceOffsite || allowance.DaSundays != before.DaSundays || allowance.DaFrom != before.DaFrom;
             // What this save changes about the person, field by field, for the audit trail.
             var people = (await conn.QueryAsync<(Guid id, string name)>("SELECT id, full_name FROM app_user WHERE id = ANY(@ids)", new { ids = named.Concat(chain).Distinct().ToArray() })).ToDictionary(p => p.id, p => p.name);
@@ -127,6 +149,7 @@ public static class AdminEndpoints
             Changed("is_active", "Active", YesNo(existing.IsActive), YesNo(input.IsActive ?? existing.IsActive));
             Changed("approvers", "Approvers", Order(named), Order(chain));
             Changed("auto_approve", "Claims need no approval", YesNo(existing.AutoApprove), YesNo(auto));
+            Changed("grade", "Grade", existing.GradeName, grade.Name);
             Changed("daily_allowance", "Daily allowance at home", Amount(before.DailyAllowance), Amount(allowance.DailyAllowance));
             Changed("daily_allowance_offsite", "Daily allowance offsite", Amount(before.DailyAllowanceOffsite), Amount(allowance.DailyAllowanceOffsite));
             if (before.Any || allowance.Any)
@@ -141,10 +164,10 @@ public static class AdminEndpoints
             await conn.ExecuteAsync("""
                 UPDATE app_user SET email = @email, full_name = @name, employee_code = @code, department = @dept, role = @role::user_role,
                                     is_active = coalesce(@isActive, is_active), session_version = session_version + @bump,
-                                    daily_allowance = @allowance, daily_allowance_offsite = @offsite, da_sundays = @sundays, da_from = @from, auto_approve = @auto, updated_at = now()
+                                    daily_allowance = @allowance, daily_allowance_offsite = @offsite, da_sundays = @sundays, da_from = @from, auto_approve = @auto, grade_id = @grade, updated_at = now()
                 WHERE id = @id
                 """, new { id, email = input.Email.Trim(), name = input.FullName.Trim(), code = input.EmployeeCode?.Trim(), dept = input.Department?.Trim(), role = input.Role, input.IsActive, bump = roleChanged ? 1 : 0,
-                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom, auto }, tx);
+                           allowance = allowance.DailyAllowance, offsite = allowance.DailyAllowanceOffsite, sundays = allowance.DaSundays, from = allowance.DaFrom, auto, grade = grade.Id }, tx);
             // Claims still waiting move onto the new order; any that now need nobody else are approved.
             var finished = chainChanged ? await Approvals.Save(conn, tx, id, chain, me.UserId) : 0;
             if (stopsApproving) finished += await Approvals.Unseat(conn, tx, id, me.UserId);
@@ -175,6 +198,64 @@ public static class AdminEndpoints
             await conn.ExecuteAsync("UPDATE password_reset SET resolved_at = now() WHERE user_id = @id AND resolved_at IS NULL; UPDATE refresh_token SET revoked_at = now() WHERE user_id = @id AND revoked_at IS NULL", new { id });
             await Audit.Log(conn, null, http, me, "user.reset_password", "user", id, "Reset a person's password");
             return Results.NoContent();
+        });
+
+        // Grades: the levels people are placed in, each of which may carry spending limits of its own. Administrators
+        // read them, to place the people they look after; naming them, like the limits, is the super admin's.
+        people.MapGet("/grades", async (HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            await using var conn = await db.Open();
+            return Results.Ok(new { items = await conn.QueryAsync<GradeRow>(GradeSql + " ORDER BY g.sort_order, g.name", new { companyId = me.CompanyId }) });
+        });
+
+        g.MapPost("/grades", async (GradeInput input, HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            var name = GradeName(input);
+            await using var conn = await db.Open();
+            if (await conn.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM grade WHERE company_id = @companyId AND lower(name) = lower(@name))", new { companyId = me.CompanyId, name }))
+                throw ApiException.Conflict("grade_taken", "There is already a grade with this name");
+            var id = await conn.ExecuteScalarAsync<Guid>(
+                "INSERT INTO grade(company_id, name, sort_order) VALUES (@companyId, @name, coalesce(@sort, (SELECT coalesce(max(sort_order), 0) + 10 FROM grade WHERE company_id = @companyId))) RETURNING id",
+                new { companyId = me.CompanyId, name, sort = input.SortOrder });
+            await Audit.Log(conn, null, http, me, "grade.create", "grade", id, $"Added the grade {name}", new { name });
+            return Results.Ok(await conn.QuerySingleAsync<GradeRow>(GradeSql + " AND g.id = @id", new { companyId = me.CompanyId, id }));
+        });
+
+        g.MapPut("/grades/{id:guid}", async (Guid id, GradeInput input, HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            var name = GradeName(input);
+            await using var conn = await db.Open();
+            var was = await conn.ExecuteScalarAsync<string?>("SELECT name FROM grade WHERE id = @id AND company_id = @companyId", new { id, companyId = me.CompanyId }) ?? throw ApiException.NotFound("Grade");
+            if (await conn.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM grade WHERE company_id = @companyId AND lower(name) = lower(@name) AND id <> @id)", new { companyId = me.CompanyId, name, id }))
+                throw ApiException.Conflict("grade_taken", "There is already a grade with this name");
+            await conn.ExecuteAsync("UPDATE grade SET name = @name, sort_order = coalesce(@sort, sort_order) WHERE id = @id", new { id, name, sort = input.SortOrder });
+            await Audit.Log(conn, null, http, me, "grade.update", "grade", id, was == name ? $"Saved the grade {name}" : $"Renamed the grade {was} to {name}", new { name, was });
+            return Results.Ok(await conn.QuerySingleAsync<GradeRow>(GradeSql + " AND g.id = @id", new { companyId = me.CompanyId, id }));
+        });
+
+        // Removing a grade takes its limits with it; the people in it stay, in no grade.
+        g.MapDelete("/grades/{id:guid}", async (Guid id, HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            await using var conn = await db.Open();
+            var row = await conn.QuerySingleOrDefaultAsync<GradeRow>(GradeSql + " AND g.id = @id", new { companyId = me.CompanyId, id }) ?? throw ApiException.NotFound("Grade");
+            await using var tx = await conn.BeginTransactionAsync();
+            var rules = await conn.ExecuteScalarAsync<int>("SELECT count(*) FROM policy_rule WHERE grade_id = @id", new { id }, tx);
+            await conn.ExecuteAsync("DELETE FROM grade WHERE id = @id", new { id }, tx);
+            await Audit.Log(conn, tx, http, me, "grade.delete", "grade", id, $"Removed the grade {row.Name}{(row.People > 0 ? $", which {row.People} {(row.People == 1 ? "person was" : "people were")} in" : "")}{(rules > 0 ? $", and its {rules} limit rule(s)" : "")}", new { name = row.Name, people = row.People, rules });
+            await tx.CommitAsync();
+            return Results.NoContent();
+        });
+
+        // Every rule, for the policy screen: for everyone, by grade and by person; with the grades to choose from.
+        g.MapGet("/policy", async (HttpContext http, Db db) =>
+        {
+            var me = Current.From(http.User);
+            await using var conn = await db.Open();
+            return Results.Ok(await WholePolicy(conn, me.CompanyId));
         });
 
         g.MapGet("/categories", async (HttpContext http, Db db) =>
@@ -210,28 +291,65 @@ public static class AdminEndpoints
             return Results.Ok(await conn.QuerySingleAsync<CatalogueEndpoints.CategoryRow>(CatalogueEndpoints.CategorySql + " AND id = @id", new { companyId = me.CompanyId, id }));
         });
 
-        // Replace the whole policy in one call: the app edits it as a table.
-        g.MapPut("/policy", async (List<RuleInput> rules, HttpContext http, Db db) =>
+        // Replaces the rules of one scope in one call; the app edits each as a table. With neither a grade nor a person
+        // named, the scope is everyone: the company-wide rule and the per-category ones. With one of them, it is that
+        // grade's or that person's limits, which are only the two caps; rows that set neither are not kept.
+        g.MapPut("/policy", async (List<RuleInput> rules, HttpContext http, Db db, Guid? gradeId, Guid? userId) =>
         {
             var me = Current.From(http.User);
-            if (rules.Count(r => r.CategoryId is null) > 1) throw ApiException.Validation("Only one company-wide rule is allowed");
+            if (gradeId is not null && userId is not null) throw ApiException.Validation("Limits are for a grade or for a person, not both");
+            if (rules.Count(r => r.CategoryId is null) > 1) throw ApiException.Validation("Only one rule for every category is allowed");
             if (rules.GroupBy(r => r.CategoryId).Any(g => g.Count() > 1)) throw ApiException.Validation("Duplicate category rule");
             foreach (var r in rules)
                 if (r.MaxPerClaim is < 0 || r.MaxPerMonth is < 0 || r.ReceiptRequiredAbove is < 0 || r.MaxDaysToSubmit is < 0)
                     throw ApiException.Validation("Limits cannot be negative");
             await using var conn = await db.Open();
+            var scoped = gradeId is not null || userId is not null;
+            var whose = gradeId is not null
+                ? "grade " + (await conn.ExecuteScalarAsync<string?>("SELECT name FROM grade WHERE id = @gradeId AND company_id = @companyId", new { gradeId, companyId = me.CompanyId }) ?? throw ApiException.NotFound("Grade"))
+                : userId is not null
+                    ? await conn.ExecuteScalarAsync<string?>("SELECT full_name FROM app_user WHERE id = @userId AND company_id = @companyId", new { userId, companyId = me.CompanyId }) ?? throw ApiException.NotFound("User")
+                    : null;
+            if (scoped) rules = rules.Where(r => r.MaxPerClaim is not null || r.MaxPerMonth is not null).ToList();
             await using var tx = await conn.BeginTransactionAsync();
-            await conn.ExecuteAsync("DELETE FROM policy_rule WHERE company_id = @companyId", new { companyId = me.CompanyId }, tx);
+            await conn.ExecuteAsync("DELETE FROM policy_rule WHERE company_id = @companyId AND grade_id IS NOT DISTINCT FROM @gradeId AND user_id IS NOT DISTINCT FROM @userId", new { companyId = me.CompanyId, gradeId, userId }, tx);
             foreach (var r in rules)
                 await conn.ExecuteAsync("""
-                    INSERT INTO policy_rule(company_id, category_id, max_per_claim, max_per_month, receipt_required_above, max_days_to_submit, notes)
-                    VALUES (@companyId, @categoryId, @maxPerClaim, @maxPerMonth, coalesce(@receiptAbove, 0), @maxDays, @notes)
-                    """, new { companyId = me.CompanyId, r.CategoryId, r.MaxPerClaim, r.MaxPerMonth, receiptAbove = r.ReceiptRequiredAbove, maxDays = r.MaxDaysToSubmit, notes = r.Notes?.Trim() }, tx);
-            await Audit.Log(conn, tx, http, me, "policy.update", "policy", me.CompanyId, $"Saved the spending policy ({rules.Count} rule(s))", new { rules });
+                    INSERT INTO policy_rule(company_id, grade_id, user_id, category_id, max_per_claim, max_per_month, receipt_required_above, max_days_to_submit, notes)
+                    VALUES (@companyId, @gradeId, @userId, @categoryId, @maxPerClaim, @maxPerMonth, coalesce(@receiptAbove, 0), @maxDays, @notes)
+                    """, new { companyId = me.CompanyId, gradeId, userId, r.CategoryId, r.MaxPerClaim, r.MaxPerMonth, receiptAbove = scoped ? null : r.ReceiptRequiredAbove, maxDays = scoped ? null : r.MaxDaysToSubmit, notes = scoped ? null : r.Notes?.Trim() }, tx);
+            await Audit.Log(conn, tx, http, me, "policy.update", "policy", me.CompanyId,
+                whose is null ? $"Saved the spending policy ({rules.Count} rule(s))" : rules.Count == 0 ? $"Removed the spending limits of {whose}" : $"Saved the spending limits of {whose} ({rules.Count} rule(s))",
+                new { rules, grade_id = gradeId, user_id = userId });
             await tx.CommitAsync();
-            var rows = await conn.QueryAsync<CatalogueEndpoints.PolicyRuleRow>(CatalogueEndpoints.PolicySql, new { companyId = me.CompanyId });
-            return Results.Ok(new { items = rows });
+            return Results.Ok(await WholePolicy(conn, me.CompanyId));
         });
+    }
+
+    /// <summary>The policy as the super admin's screen reads it. items is the rules for everyone, which is all that older copies of the app know of.</summary>
+    private static async Task<object> WholePolicy(Npgsql.NpgsqlConnection conn, Guid companyId)
+    {
+        var rules = (await conn.QueryAsync<CatalogueEndpoints.PolicyRuleRow>(CatalogueEndpoints.AllPolicySql, new { companyId })).ToList();
+        var grades = await conn.QueryAsync<GradeRow>(GradeSql + " ORDER BY g.sort_order, g.name", new { companyId });
+        return new { items = rules.Where(r => r.GradeId is null && r.UserId is null), rules, grades };
+    }
+
+    private static string GradeName(GradeInput input)
+    {
+        var name = input.Name?.Trim();
+        if (string.IsNullOrEmpty(name)) throw ApiException.Validation("Give the grade a name");
+        if (name.Length > 60) throw ApiException.Validation("Keep the grade's name under 60 characters");
+        return name;
+    }
+
+    /// <summary>The grade a save leaves a person in: left out keeps what they have, the empty id takes them out of any, and anything else has to be one of the company's grades.</summary>
+    private static async Task<(Guid? Id, string? Name)> GradeFor(Npgsql.NpgsqlConnection conn, Guid companyId, Guid? asked, (Guid? Id, string? Name) before)
+    {
+        if (asked is null) return before;
+        if (asked == Guid.Empty) return (null, null);
+        var name = await conn.ExecuteScalarAsync<string?>("SELECT name FROM grade WHERE id = @id AND company_id = @companyId", new { id = asked, companyId })
+            ?? throw ApiException.Validation("Grade not found");
+        return (asked, name);
     }
 
     private static void ValidateUser(UserInput input, bool creating)
